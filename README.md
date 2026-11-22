@@ -113,4 +113,4 @@ make test        # about 115 tests, about 1 second, no network, no API key
 make examples    # regenerate the synthetic data (a test fails if it is stale)
 ```
 
-MIT licence.
+Functional Source License 1.1 with an Apache 2.0 future licence (FSL-1.1-ALv2), see LICENSE.md. You can read, run, modify and use it for any purpose except offering a competing product or service; each version becomes Apache 2.0 two years after its release.

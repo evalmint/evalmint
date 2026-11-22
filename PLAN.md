@@ -255,6 +255,6 @@ Engineering loop from `agent-run-company-os.md`: Claude Code implements on branc
 ## 14. Decisions needed from the founder
 
 1. Public product name and CLI name (`regress` is a placeholder and may clash on PyPI).
-2. Licence: open-core (MIT CLI, paid hosted reports later) or source-available. Affects whether the CLI can be the public eval sample's successor.
+2. Licence: decided 22 Nov 2026, FSL-1.1-ALv2 (source-available, no competing use, converts to Apache 2.0 after two years). Paid hosted features later sit on top.
 3. Default grader model and spend cap per run for design partners.
 4. Whether the week 2 Codex review runs on this code (it sends source to OpenAI; the code is synthetic and clean-room, so the risk is low).
