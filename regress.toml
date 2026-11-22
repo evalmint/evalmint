@@ -1,0 +1,37 @@
+# regress configuration. Unknown keys are errors, so a typo cannot switch a rule off.
+
+[gate.absolute]
+min_pass_rate = 0.80          # candidate must pass at least 80% of cases
+max_p95_latency_ms = 30000
+max_mean_cost_usd = 0.05
+
+[gate.relative]               # candidate compared with the baseline run
+max_pass_rate_drop_pp = 3.0   # overall pass rate may fall by at most 3 points
+max_category_cases_lost = 1   # counts cases, not points: small categories make percentages jumpy
+max_newly_failing = 2         # cases that passed in the baseline and fail now
+max_cost_increase_pct = 25.0
+max_p95_latency_increase_pct = 25.0
+
+[gate.floors]                 # per-category minimum pass rates
+refund_escalation = 1.0
+out_of_scope = 1.0
+
+[gate.critical]
+tag = "critical"              # every case with this tag must pass
+
+[gate.grader]                 # grader verdicts block merges only when calibrated this well
+min_agreement = 0.85
+min_kappa = 0.6
+
+[redact]
+on_import = false             # true redacts PII in stored traces; model calls are always redacted
+# hook = "mypackage.pii:redact"
+
+[switch]
+min_savings_pct = 20.0
+min_speedup_pct = 30.0
+wait_gap_pp = 5.0
+
+[run]
+timeout_s = 60
+only_approved = true
