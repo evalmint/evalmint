@@ -168,6 +168,8 @@ class RunRecord:
     cost_usd: float | None = None
     error: str | None = None
     tags: list[str] = field(default_factory=list)
+    failed_by: str | None = None  # "error", "checks" or "grader"; None when passed or skipped
+    skipped: bool = False  # rubric-only case run without a grader
 
     def to_dict(self) -> dict:
         return asdict(self)
