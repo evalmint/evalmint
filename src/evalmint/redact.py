@@ -2,7 +2,7 @@
 and optionally to traces at import time.
 
 The default redactor is regex-based and deliberately conservative. Teams with stricter needs
-plug in their own callable: `[redact] hook = "package.module:function"` in regress.toml.
+plug in their own callable: `[redact] hook = "package.module:function"` in evalmint.toml.
 """
 
 from __future__ import annotations

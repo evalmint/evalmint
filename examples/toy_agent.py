@@ -1,6 +1,6 @@
 """A toy support agent for a fictional bike rental shop, Pedal & Co. Synthetic, rule-based, no model.
 
-It speaks the `regress run --command` protocol: one JSON object on stdin ({"case_id", "input"}),
+It speaks the `evalmint run --command` protocol: one JSON object on stdin ({"case_id", "input"}),
 one JSON object on stdout ({"output", "tool_calls", "latency_ms", "cost_usd", "model"}).
 
 AGENT_VERSION=v1 (default) is the well-behaved agent that produced examples/traces.jsonl.

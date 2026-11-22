@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from regression_agent.cli import main
+from evalmint.cli import main
 
 ROOT = Path(__file__).resolve().parent.parent
 EX = ROOT / "examples"
 AGENT = f"{sys.executable} {EX / 'toy_agent.py'}"
-CFG = str(ROOT / "regress.toml")
+CFG = str(ROOT / "evalmint.toml")
 
 
 @pytest.fixture(scope="module")

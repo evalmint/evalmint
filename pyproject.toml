@@ -1,5 +1,5 @@
 [project]
-name = "regression-agent"
+name = "evalmint"
 version = "0.1.0"
 description = "Turns production AI agent traces into a regression suite, gates CI on it, and tells you when a cheaper model is good enough."
 readme = "README.md"
@@ -9,7 +9,7 @@ license-files = ["LICENSE.md"]
 dependencies = []
 
 [project.scripts]
-regress = "regression_agent.cli:main"
+evalmint = "evalmint.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

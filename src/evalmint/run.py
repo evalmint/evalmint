@@ -108,5 +108,5 @@ def write_run(out_dir: str | Path, records: list[RunRecord], meta: dict) -> dict
 def load_run(run_dir: str | Path) -> list[RunRecord]:
     p = Path(run_dir) / "records.jsonl"
     if not p.exists():
-        raise FileNotFoundError(f"{p} not found; run `regress run --out {run_dir}` first")
+        raise FileNotFoundError(f"{p} not found; run `evalmint run --out {run_dir}` first")
     return [RunRecord.from_dict(json.loads(line)) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]

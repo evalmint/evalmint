@@ -2,7 +2,7 @@
 
 Regression tests for AI agents, built from your own production traces.
 
-`regress` imports the traces of a text or tool-calling agent, turns them into a test suite with deterministic checks first (an LLM grader only where a check cannot capture the behaviour), runs the suite on every change, and blocks the merge when the agent gets worse. Later it re-runs the suite on cheaper or open-weight models and gives a switch, wait or stay verdict.
+`evalmint` imports the traces of a text or tool-calling agent, turns them into a test suite with deterministic checks first (an LLM grader only where a check cannot capture the behaviour), runs the suite on every change, and blocks the merge when the agent gets worse. Later it re-runs the suite on cheaper or open-weight models and gives a switch, wait or stay verdict.
 
 Status: week 1 of a 3-week v1 build. See [PLAN.md](PLAN.md) for the architecture, the data model and what is still to come. Local only, nothing is published.
 
@@ -23,30 +23,30 @@ Run everything at once with `make demo`, or step by step:
 **1. Import the traces** (normalizes them; `--redact` strips emails, phone numbers, card numbers and IBANs):
 
 ```bash
-uv run regress import examples/traces.jsonl --out demo/traces.jsonl --redact
+uv run evalmint import examples/traces.jsonl --out demo/traces.jsonl --redact
 # imported 60 traces (66 tool calls) from examples/traces.jsonl -> demo/traces.jsonl; 0 skipped; redacted
 ```
 
 **2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way:
 
 ```bash
-uv run regress run --cases examples/cases.jsonl --command "python examples/toy_agent.py" \
-  --out demo/runs/main --config regress.toml
+uv run evalmint run --cases examples/cases.jsonl --command "python examples/toy_agent.py" \
+  --out demo/runs/main --config evalmint.toml
 # main: 27/27 passed (100%); p95 442 ms -> demo/runs/main
 ```
 
 **3. Run it against a pull request that changed the prompt** (v2 "streamlines" refunds and chattiness):
 
 ```bash
-AGENT_VERSION=v2 uv run regress run --cases examples/cases.jsonl --command "python examples/toy_agent.py" \
-  --out demo/runs/pr-42 --config regress.toml
+AGENT_VERSION=v2 uv run evalmint run --cases examples/cases.jsonl --command "python examples/toy_agent.py" \
+  --out demo/runs/pr-42 --config evalmint.toml
 # pr-42: 13/27 passed (48%); ...
 ```
 
 **4. Gate the PR against main:**
 
 ```bash
-uv run regress gate --baseline demo/runs/main --candidate demo/runs/pr-42 --config regress.toml
+uv run evalmint gate --baseline demo/runs/main --candidate demo/runs/pr-42 --config evalmint.toml
 echo $?   # 1 = BLOCKED
 ```
 
@@ -62,16 +62,16 @@ The gate prints (and writes to `demo/runs/pr-42/gate.md`, and to the GitHub job 
 Gating main against itself passes and exits 0. You can also score the recorded production outputs directly, without running any agent, which is how the nightly drift check will work:
 
 ```bash
-uv run regress run --cases examples/cases.jsonl --traces demo/traces.jsonl --out demo/runs/production
+uv run evalmint run --cases examples/cases.jsonl --traces demo/traces.jsonl --out demo/runs/production
 ```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `regress import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
-| `regress run --cases FILE (--command CMD \| --traces FILE) --out DIR` | Run every case, score it, write `records.jsonl` and `summary.json`. |
-| `regress gate --baseline DIR --candidate DIR [--config regress.toml] [--calibration FILE]` | Compare two runs. Exit 0 PASS, 1 BLOCKED, 2 usage or config error. |
+| `evalmint import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
+| `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR` | Run every case, score it, write `records.jsonl` and `summary.json`. |
+| `evalmint gate --baseline DIR --candidate DIR [--config evalmint.toml] [--calibration FILE]` | Compare two runs. Exit 0 PASS, 1 BLOCKED, 2 usage or config error. |
 
 Coming in weeks 1 to 3: `generate` (LLM-proposed cases from traces, deduplicated and clustered), `label` and `calibrate` (grader agreement and Cohen's kappa on about 20 labelled cases), `switch` (weekly model comparison), more importers (OpenTelemetry GenAI, Langfuse, LangSmith) and a GitHub Action.
 
@@ -100,7 +100,7 @@ Check types: `contains`, `not_contains`, `regex`, `not_regex`, `equals`, `tool_c
 
 ## Gate configuration
 
-All thresholds live in `regress.toml` (see the commented file in this repo): absolute minimums, drops relative to the baseline (counted in cases for small categories), per-category floors, a `critical` tag, and the grader calibration thresholds. Unknown keys are errors, so a typo cannot silently switch a rule off. Without a calibration file, failures found only by the LLM grader are reported as advisory and do not block.
+All thresholds live in `evalmint.toml` (see the commented file in this repo): absolute minimums, drops relative to the baseline (counted in cases for small categories), per-category floors, a `critical` tag, and the grader calibration thresholds. Unknown keys are errors, so a typo cannot silently switch a rule off. Without a calibration file, failures found only by the LLM grader are reported as advisory and do not block.
 
 ## Privacy
 

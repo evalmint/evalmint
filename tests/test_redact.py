@@ -1,5 +1,5 @@
-from regression_agent.redact import default_redactor, load_hook, redact_trace
-from regression_agent.schema import Trace
+from evalmint.redact import default_redactor, load_hook, redact_trace
+from evalmint.schema import Trace
 
 
 def test_redacts_email_phone_card_iban():

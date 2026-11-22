@@ -1,6 +1,6 @@
 import pytest
 
-from regression_agent.checks import REGISTRY, Observation, run_checks, validate_spec
+from evalmint.checks import REGISTRY, Observation, run_checks, validate_spec
 
 OBS = Observation(
     output="Your booking BK-1042 is confirmed. Total: 1,250.50 EUR.",

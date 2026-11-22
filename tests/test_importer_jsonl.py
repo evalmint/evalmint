@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from regression_agent.importers import get_importer
+from evalmint.importers import get_importer
 
 
 def write_lines(path, rows):

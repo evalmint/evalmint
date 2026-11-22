@@ -2,7 +2,7 @@
 
 The decision is deterministic. Model adapters that produce the candidate run (Anthropic API,
 OpenAI-compatible endpoints such as vLLM or Ollama) arrive in week 3; until then a candidate
-run is any `regress run` output, for example the team's agent run with MODEL=<candidate>.
+run is any `evalmint run` output, for example the team's agent run with MODEL=<candidate>.
 """
 
 from __future__ import annotations

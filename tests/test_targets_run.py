@@ -1,10 +1,10 @@
 import json
 import sys
 
-from regression_agent.checks import Observation
-from regression_agent.run import load_run, run_case, run_suite, summarize, write_run
-from regression_agent.schema import Case, RunRecord, Trace
-from regression_agent.targets import CommandTarget, ReplayTarget, TargetResult
+from evalmint.checks import Observation
+from evalmint.run import load_run, run_case, run_suite, summarize, write_run
+from evalmint.schema import Case, RunRecord, Trace
+from evalmint.targets import CommandTarget, ReplayTarget, TargetResult
 
 
 def case(**kw):

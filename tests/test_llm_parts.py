@@ -1,13 +1,13 @@
 import pytest
 
-from regression_agent.calibrate import calibrate, cohen_kappa, score
-from regression_agent.checks import Observation
-from regression_agent.generate import (dedup_and_trim, generate_cases, normalize_input, propose,
+from evalmint.calibrate import calibrate, cohen_kappa, score
+from evalmint.checks import Observation
+from evalmint.generate import (dedup_and_trim, generate_cases, normalize_input, propose,
                                        stratified_sample, validate_proposals)
-from regression_agent.grader import LLMGrader, build_prompt
-from regression_agent.llm import BudgetExceeded, FakeLLM, RedactingClient
-from regression_agent.schema import Case, RunRecord, Trace
-from regression_agent.switch import verdict
+from evalmint.grader import LLMGrader, build_prompt
+from evalmint.llm import BudgetExceeded, FakeLLM, RedactingClient
+from evalmint.schema import Case, RunRecord, Trace
+from evalmint.switch import verdict
 
 
 def tr(i, inp, out, tools=(), failure=False):

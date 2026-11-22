@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from regression_agent.schema import Case, RunRecord, SchemaError, Trace, load_cases, write_jsonl
+from evalmint.schema import Case, RunRecord, SchemaError, Trace, load_cases, write_jsonl
 
 
 def trace_dict(**kw):

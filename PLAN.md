@@ -2,11 +2,11 @@
 
 Written 2026-11-22. Local only: no remote, no publishing, no paid services.
 
-Working names: product "regression agent", Python package `regression_agent`, CLI `regress`. The public name is an open decision (see the end).
+Name decided 22 Nov 2026: Evalmint (domain evalmint.ai). Python package `evalmint`, CLI `evalmint`.
 
 ## 1. What v1 does
 
-A team that runs a text or tool-calling AI agent in production points `regress` at its traces. The tool:
+A team that runs a text or tool-calling AI agent in production points `evalmint` at its traces. The tool:
 
 1. Imports the traces into one normalized schema (JSONL first; OpenTelemetry GenAI spans, Langfuse and LangSmith exports behind the same interface).
 2. Proposes 50 to 100 test cases from them: an LLM drafts cases, deterministic dedup and clustering trims them, the team reviews.
@@ -34,11 +34,11 @@ cases.jsonl   (Case records: input, deterministic checks, optional rubric)
 runs/<name>/records.jsonl + summary.json
    |  checks.py (deterministic, free)  ->  grader.py (LLM, only where a rubric exists)
    v
-gate.py: candidate vs baseline + regress.toml thresholds  ->  gate.md, exit 0 PASS / 1 BLOCKED
+gate.py: candidate vs baseline + evalmint.toml thresholds  ->  gate.md, exit 0 PASS / 1 BLOCKED
 switch.py: baseline model vs candidate models  ->  weekly switch / wait / stay report
 ```
 
-Modules (all in `src/regression_agent/`):
+Modules (all in `src/evalmint/`):
 
 | Module | Role | Status after day 1 |
 |---|---|---|
@@ -48,14 +48,14 @@ Modules (all in `src/regression_agent/`):
 | `checks.py` | deterministic check registry and runner | built |
 | `targets.py` | how a case gets an output: replay recorded traces, or a shell command speaking JSON on stdin and stdout | built |
 | `run.py` | run cases against a target, score, write records and summary | built |
-| `config.py` | load `regress.toml` | built |
+| `config.py` | load `evalmint.toml` | built |
 | `gate.py` | regression gate | built |
 | `llm.py` | `LLMClient` protocol, `FakeLLM`, `RedactingClient` wrapper | interface plus fake |
 | `generate.py` | case proposal (LLM) plus deterministic dedup and clustering | interface plus dedup |
 | `grader.py` | LLM grader with a JSON verdict | interface plus fake-backed tests |
 | `calibrate.py` | agreement, Cohen's kappa, confusion matrix | built (pure math) |
 | `switch.py` | switch, wait or stay verdict from two summaries | built (pure logic); model adapters week 3 |
-| `cli.py` | `regress import`, `run`, `gate` (later `generate`, `label`, `calibrate`, `switch`) | three commands built |
+| `cli.py` | `evalmint import`, `run`, `gate` (later `generate`, `label`, `calibrate`, `switch`) | three commands built |
 
 Runtime dependencies on day 1: none outside the standard library (Python 3.11+, `tomllib`, `argparse`, `json`, `urllib`). Dev: `pytest`. The Anthropic SDK becomes an optional extra in week 2; the OpenAI-compatible adapter uses `urllib` so vLLM, Ollama and any compatible server work without another SDK. No torch, no transformers, no embeddings model: clustering is lexical (token sets, Jaccard) in v1.
 
@@ -127,7 +127,7 @@ Fixtures for 2 to 4 are written by hand from public documentation, never from a 
 3. **Propose.** The LLM gets a batch of traces and a JSON schema and returns candidate cases: input, category, deterministic checks drawn from the trace (tools that must be called, numbers or IDs that must appear, format, refusal or no refusal), and a rubric only when no deterministic check can capture the behaviour.
 4. **Validate.** Drop proposals whose checks reference unknown check types or fail against their own source trace when the trace was a good run (a case that the known-good production output fails is a broken case).
 5. **Dedup and cluster (deterministic).** Normalize inputs (lowercase, collapse numbers and IDs to placeholders, strip punctuation), drop exact duplicates, then greedy Jaccard clustering on token sets (threshold 0.8 by default). Keep at most N cases per cluster, preferring cases with more deterministic checks. Target 50 to 100 cases.
-6. **Review and label.** The team approves cases (`status: approved`) and labels about 20 of them pass or fail against the current agent's output. Labelling is a CLI flow in week 2 (`regress label`, one case at a time in the terminal, writes `label`); a small local HTML page is a stretch goal.
+6. **Review and label.** The team approves cases (`status: approved`) and labels about 20 of them pass or fail against the current agent's output. Labelling is a CLI flow in week 2 (`evalmint label`, one case at a time in the terminal, writes `label`); a small local HTML page is a stretch goal.
 
 Cost guard: every LLM-backed command takes `--max-usd` (default 1.00) and stops before a call that would exceed it, using token counts times the configured price table.
 
@@ -156,13 +156,13 @@ LLM grader (week 2): a single-criterion rubric, verdict `pass` or `fail` with a 
 ## 7. Grader calibration
 
 - The team labels about 20 cases (aim for at least 6 of each label so kappa is meaningful).
-- `regress calibrate` runs the grader on those cases and writes `calibration.json`: agreement, Cohen's kappa, confusion matrix, per-item disagreements with both reasons.
+- `evalmint calibrate` runs the grader on those cases and writes `calibration.json`: agreement, Cohen's kappa, confusion matrix, per-item disagreements with both reasons.
 - Trust rule (config): agreement at least 0.85 and kappa at least 0.6. Below that, grader verdicts are reported but are advisory: the gate ignores grader-only failures and says so.
 - Recalibrate when the grader model, the grader prompt or more than 20% of the rubric cases change. The gate can require a calibration no older than N days.
 
 ## 8. Regression gate
 
-`regress.toml`, `[gate]` section (defaults ship in the example config):
+`evalmint.toml`, `[gate]` section (defaults ship in the example config):
 
 ```toml
 [gate.absolute]
@@ -188,9 +188,9 @@ min_agreement = 0.85
 min_kappa = 0.6
 ```
 
-`regress gate --baseline runs/base --candidate runs/pr --config regress.toml` writes `gate.md` next to the candidate, prints it, appends it to `$GITHUB_STEP_SUMMARY` when that variable exists, and exits 0 for PASS or 1 for BLOCKED. A missing section disables its rules; an unknown key is an error, so a typo cannot silently switch a rule off.
+`evalmint gate --baseline runs/base --candidate runs/pr --config evalmint.toml` writes `gate.md` next to the candidate, prints it, appends it to `$GITHUB_STEP_SUMMARY` when that variable exists, and exits 0 for PASS or 1 for BLOCKED. A missing section disables its rules; an unknown key is an error, so a typo cannot silently switch a rule off.
 
-GitHub Action (week 2): a composite `action.yml` that installs with `uv`, runs `regress run` against the PR and `regress gate` against the baseline committed on the default branch (`.regress/baseline/`). The baseline is refreshed only by an explicit, reviewed commit. Workflow pattern reused from the public eval sample: offline job always, model job only when the secret exists.
+GitHub Action (week 2): a composite `action.yml` that installs with `uv`, runs `evalmint run` against the PR and `evalmint gate` against the baseline committed on the default branch (`.evalmint/baseline/`). The baseline is refreshed only by an explicit, reviewed commit. Workflow pattern reused from the public eval sample: offline job always, model job only when the secret exists.
 
 ## 9. Model-switch comparison
 
@@ -208,7 +208,7 @@ GitHub Action (week 2): a composite `action.yml` that installs with `uv`, runs `
 
 - Customer traces stay on the customer's machine or CI runner. v1 has no hosted component and no telemetry.
 - `redact.py` provides a default redactor (emails, phone numbers, payment card numbers with a Luhn check, IBANs) and accepts a custom callable from config (`redact.hook = "mypkg.module:function"`). The `RedactingClient` wrapper applies it to every prompt before any model call; tests assert that a fake client never receives an unredacted email.
-- `regress import --redact` also redacts at rest, for teams that want the normalized file clean.
+- `evalmint import --redact` also redacts at rest, for teams that want the normalized file clean.
 - API keys come from environment variables only, are never written to records or reports, and are never printed.
 
 ## 11. Build order (3 weeks at agent speed)
@@ -217,17 +217,17 @@ Engineering loop from `agent-run-company-os.md`: Claude Code implements on branc
 
 **Week 1: deterministic core (started 2026-11-22)**
 - Day 1 (done): skeleton, trace and case schemas, JSONL importer, redaction, deterministic checks, run against replay and command targets, gate with TOML config, CLI `import`, `run`, `gate`, synthetic traces and a toy agent for the demo, LLM interfaces with a fake client, calibration math, switch verdict logic.
-- Days 2 to 3: `regress generate` end to end against `FakeLLM` (sampling, prompt, schema validation, self-check against the source trace, dedup, clustering), `regress cases approve` and `regress label` (terminal flow).
-- Days 4 to 5: grader with the Anthropic adapter, `regress calibrate`, the gate's grader trust rule wired to `calibration.json`. One real calibration run on the synthetic set, capped at USD 1.
+- Days 2 to 3: `evalmint generate` end to end against `FakeLLM` (sampling, prompt, schema validation, self-check against the source trace, dedup, clustering), `evalmint cases approve` and `evalmint label` (terminal flow).
+- Days 4 to 5: grader with the Anthropic adapter, `evalmint calibrate`, the gate's grader trust rule wired to `calibration.json`. One real calibration run on the synthetic set, capped at USD 1.
 
 **Week 2: importers and CI**
 - OpenTelemetry GenAI, Langfuse and LangSmith importers with fixtures from public docs.
 - Composite GitHub Action and an example workflow; tested locally with `act` only if it is light enough, otherwise by running the same commands in a shell.
-- Nightly mode: `regress run --target replay` on freshly imported traffic, to catch drift in production without a code change.
+- Nightly mode: `evalmint run --target replay` on freshly imported traffic, to catch drift in production without a code change.
 - Codex review pass on everything from week 1.
 
 **Week 3: model switch and polish**
-- `openai_compatible` and `anthropic` model adapters; `regress switch` with a weekly markdown report.
+- `openai_compatible` and `anthropic` model adapters; `evalmint switch` with a weekly markdown report.
 - Static HTML report from summaries (optional).
 - Docs: quick start against a team's own JSONL, check reference, config reference.
 - Design-partner dry run: the founder runs the whole flow on a public agent dataset (or the public eval sample's traces) as a rehearsal of the 48-hour regression report.
@@ -254,7 +254,7 @@ Engineering loop from `agent-run-company-os.md`: Claude Code implements on branc
 
 ## 14. Decisions needed from the founder
 
-1. Public product name and CLI name (`regress` is a placeholder and may clash on PyPI).
+1. Public product name and CLI name (`evalmint` is a placeholder and may clash on PyPI).
 2. Licence: decided 22 Nov 2026, FSL-1.1-ALv2 (source-available, no competing use, converts to Apache 2.0 after two years). Paid hosted features later sit on top.
 3. Default grader model and spend cap per run for design partners.
 4. Whether the week 2 Codex review runs on this code (it sends source to OpenAI; the code is synthetic and clean-room, so the risk is low).

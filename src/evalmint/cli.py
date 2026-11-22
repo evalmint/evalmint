@@ -1,9 +1,9 @@
-"""`regress` command line.
+"""`evalmint` command line.
 
-    regress import traces.jsonl --out data/traces.jsonl [--redact]
-    regress run --cases cases.jsonl --command "python my_agent.py" --out runs/pr
-    regress run --cases cases.jsonl --traces data/traces.jsonl --out runs/prod
-    regress gate --baseline runs/main --candidate runs/pr --config regress.toml
+    evalmint import traces.jsonl --out data/traces.jsonl [--redact]
+    evalmint run --cases cases.jsonl --command "python my_agent.py" --out runs/pr
+    evalmint run --cases cases.jsonl --traces data/traces.jsonl --out runs/prod
+    evalmint gate --baseline runs/main --candidate runs/pr --config evalmint.toml
 
 Exit codes: 0 ok or PASS, 1 BLOCKED (gate) or import failure, 2 usage or config error.
 """
@@ -98,8 +98,8 @@ def cmd_gate(a) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="regress", description="Regression tests for AI agents, built from production traces.")
-    ap.add_argument("--version", action="version", version=f"regress {__version__}")
+    ap = argparse.ArgumentParser(prog="evalmint", description="Regression tests for AI agents, built from production traces.")
+    ap.add_argument("--version", action="version", version=f"evalmint {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("import", help="normalize a trace export into traces.jsonl")
@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("gate", help="compare a candidate run with a baseline; exit 1 if blocked")
     p.add_argument("--baseline", required=True)
     p.add_argument("--candidate", required=True)
-    p.add_argument("--config", default="regress.toml")
+    p.add_argument("--config", default="evalmint.toml")
     p.add_argument("--calibration", help="calibration.json; without it, grader-only failures are advisory")
     p.set_defaults(fn=cmd_gate)
     return ap

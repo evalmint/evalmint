@@ -4,7 +4,7 @@
 
 Writes:
 - examples/traces.jsonl  60 synthetic production traces (the v1 agent plus 3 hand-made bad runs)
-- examples/cases.jsonl   27 reviewed cases, a stand-in for what `regress generate` plus human
+- examples/cases.jsonl   27 reviewed cases, a stand-in for what `evalmint generate` plus human
                          review will produce in week 2. Every case points back to its trace.
 
 All names, emails and phone numbers are invented. No real customer or company data.

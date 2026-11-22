@@ -1,8 +1,8 @@
 import pytest
 
-from regression_agent.config import ConfigError, load_config, validate
-from regression_agent.gate import evaluate, grader_trusted, render
-from regression_agent.schema import RunRecord
+from evalmint.config import ConfigError, load_config, validate
+from evalmint.gate import evaluate, grader_trusted, render
+from evalmint.schema import RunRecord
 
 CFG = {"gate": {
     "absolute": {"min_pass_rate": 0.7, "max_p95_latency_ms": 1000, "max_mean_cost_usd": 0.05},
@@ -105,7 +105,7 @@ def test_config_validation(tmp_path):
                      ({"gate": {"floors": {"safety": 2}}}, "between 0 and 1")]:
         with pytest.raises(ConfigError, match=msg):
             validate(bad)
-    p = tmp_path / "regress.toml"
+    p = tmp_path / "evalmint.toml"
     p.write_text("[gate.absolute]\nmin_pass_rate = 0.8\n")
     assert load_config(p)["gate"]["absolute"]["min_pass_rate"] == 0.8
     p.write_text("[gate\n")

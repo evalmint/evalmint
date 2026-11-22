@@ -1,4 +1,4 @@
-"""regress.toml loader. Unknown keys are errors, so a typo cannot silently switch a gate rule off."""
+"""evalmint.toml loader. Unknown keys are errors, so a typo cannot silently switch a gate rule off."""
 
 from __future__ import annotations
 
