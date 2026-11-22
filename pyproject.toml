@@ -1,0 +1,22 @@
+[project]
+name = "regression-agent"
+version = "0.1.0"
+description = "Turns production AI agent traces into a regression suite, gates CI on it, and tells you when a cheaper model is good enough."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+regress = "regression_agent.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.13"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
