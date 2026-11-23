@@ -8,6 +8,7 @@ package gate
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/smartywak/evalmint/internal/pyc"
@@ -178,9 +179,13 @@ func Evaluate(base, cand []*schema.RunRecord, cfg, calibration *pyc.Object, skip
 			return nil, nil, err
 		}
 		drop := (bs.PassRate - cs.PassRate) * 100
+		change := -drop
+		if math.Abs(change) < 0.05 {
+			change = 0 // never print "-0.0 pp"
+		}
 		rule("relative", "pass rate vs baseline", drop <= m+1e-9,
 			fmt.Sprintf("%s -> %s (%s pp, max drop %s pp)", pyc.FmtPct(bs.PassRate, 0), pyc.FmtPct(cs.PassRate, 0),
-				pyc.FmtF(-drop, 1, true), pyc.Str(v)))
+				pyc.FmtF(change, 1, true), pyc.Str(v)))
 	}
 	if rel.Has("max_category_cases_lost") {
 		m, err := num(rel, "max_category_cases_lost", 0)

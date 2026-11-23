@@ -270,3 +270,11 @@ func TestConfigKeepsTableOrder(t *testing.T) {
 		t.Errorf("gate order = %s", got)
 	}
 }
+
+func TestUnchangedPassRateShowsPlusZero(t *testing.T) {
+	for _, r := range first(eval(t, suite("c1"), suite("c1"), cfg(), nil, nil)) {
+		if r.Rule == "pass rate vs baseline" && !strings.Contains(r.Detail, "(+0.0 pp") {
+			t.Errorf("detail = %q", r.Detail)
+		}
+	}
+}
