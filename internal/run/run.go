@@ -73,8 +73,24 @@ func Case(c *schema.Case, target targets.Target, grader Grader) (*schema.RunReco
 	return rec, nil
 }
 
-// Suite runs every case, or only approved ones.
+// Validate checks every check spec of every case, so a bad spec stops the run before
+// the agent is called even once.
+func Validate(cases []*schema.Case) error {
+	for _, c := range cases {
+		for _, spec := range c.Checks {
+			if err := checks.ValidateSpec(spec); err != nil {
+				return fmt.Errorf("case '%s': %w", c.ID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Suite validates every case, then runs every case, or only approved ones.
 func Suite(cases []*schema.Case, target targets.Target, grader Grader, onlyApproved bool) ([]*schema.RunRecord, error) {
+	if err := Validate(cases); err != nil {
+		return nil, err
+	}
 	out := []*schema.RunRecord{}
 	for _, c := range cases {
 		if onlyApproved && c.Status != "approved" {

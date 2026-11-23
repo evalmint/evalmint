@@ -254,3 +254,40 @@ func TestArgumentParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryHasEvalmintVersion(t *testing.T) {
+	s := summary(t, filepath.Join(runs(t), "main"))
+	if v, _ := s.Get("evalmint_version"); v != Version || s.Has("regress_version") {
+		t.Errorf("summary keys: %v", s.Keys())
+	}
+}
+
+func TestRunValidatesAllChecksBeforeRunning(t *testing.T) {
+	dir := t.TempDir()
+	cases := filepath.Join(dir, "cases.jsonl")
+	os.WriteFile(cases, []byte(`{"id": "good", "input": "x", "checks": [{"type": "contains", "value": "x"}]}`+"\n"+
+		`{"id": "bad", "input": "y", "checks": [{"type": "regex", "pattern": "("}]}`+"\n"), 0o644)
+	marker := filepath.Join(dir, "ran")
+	code, _, errs := cli("run", "--cases", cases, "--command", "touch "+marker, "--out", filepath.Join(dir, "out"))
+	if code != 2 || !strings.Contains(errs, "case 'bad'") || !strings.Contains(errs, "invalid regex") {
+		t.Errorf("exit %d stderr %q", code, errs)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the agent ran before the bad case was rejected")
+	}
+}
+
+func TestZeroTimeoutIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	cases := filepath.Join(ex, "cases.jsonl")
+	code, _, errs := cli("run", "--cases", cases, "--command", "true", "--out", filepath.Join(dir, "a"), "--timeout", "0")
+	if code != 2 || !strings.Contains(errs, "timeout must be greater than 0") {
+		t.Errorf("--timeout 0: exit %d stderr %q", code, errs)
+	}
+	toml := filepath.Join(dir, "e.toml")
+	os.WriteFile(toml, []byte("[run]\ntimeout_s = 0\n"), 0o644)
+	code, _, errs = cli("run", "--cases", cases, "--command", "true", "--out", filepath.Join(dir, "b"), "--config", toml)
+	if code != 2 || !strings.Contains(errs, "timeout must be greater than 0") {
+		t.Errorf("timeout_s = 0: exit %d stderr %q", code, errs)
+	}
+}

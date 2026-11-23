@@ -202,17 +202,16 @@ func cmdRun(a *parsed, stdout, stderr io.Writer) (int, error) {
 		}
 		target, desc = targets.NewReplay(traces), "replay:"+tr
 	} else {
-		timeout := 0.0
-		if t := a.str("--timeout"); t != "" {
-			timeout, _ = strconv.ParseFloat(strings.TrimSpace(t), 64)
+		v := rcfg.GetOr("timeout_s", 60.0)
+		timeout, ok := pyc.Number(v)
+		if !ok {
+			return 0, fmt.Errorf("[run] timeout_s must be a number, got %s", pyc.Repr(v))
 		}
-		if timeout == 0 {
-			v := rcfg.GetOr("timeout_s", 60.0)
-			f, ok := pyc.Number(v)
-			if !ok {
-				return 0, fmt.Errorf("[run] timeout_s must be a number, got %s", pyc.Repr(v))
-			}
-			timeout = f
+		if a.set["--timeout"] {
+			timeout, _ = strconv.ParseFloat(strings.TrimSpace(a.str("--timeout")), 64)
+		}
+		if !(timeout > 0) {
+			return 0, errors.New("timeout must be greater than 0 seconds")
 		}
 		cmd, err := targets.NewCommand(a.str("--command"), timeout, nil)
 		if err != nil {
@@ -241,7 +240,7 @@ func cmdRun(a *parsed, stdout, stderr io.Writer) (int, error) {
 		name = pyc.PathName(out)
 	}
 	meta := pyc.NewObject("name", name, "target", desc, "cases_file", casesFile,
-		"git_sha", run.GitSHA(), "regress_version", Version)
+		"git_sha", run.GitSHA(), "evalmint_version", Version)
 	s, err := run.Write(out, records, meta)
 	if err != nil {
 		return 0, err
