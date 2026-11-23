@@ -14,8 +14,6 @@ Needs Go 1.27. The result is a single binary with no runtime dependencies; the o
 go build -o evalmint ./cmd/evalmint    # or: make build, or: go install ./cmd/evalmint
 ```
 
-The Go binary is a port of the original Python implementation, which stays in `src/evalmint/` until parity is accepted. `make parity` runs the demo below with both and fails on any difference (see [Go port](#go-port)).
-
 ## Two-minute demo
 
 The `examples/` folder holds a synthetic world: a support agent for a fictional bike rental shop, Pedal & Co. It looks up bookings, checks availability, issues refunds up to 100 EUR and escalates anything larger or any complaint to a person. `examples/traces.jsonl` holds 60 of its "production" runs (all names, emails and phone numbers are invented), and `examples/cases.jsonl` holds 27 reviewed cases built from them.
@@ -106,22 +104,20 @@ All thresholds live in `evalmint.toml` (see the commented file in this repo): ab
 
 ## Privacy
 
-Traces stay where you run the tool. There is no hosted component and no telemetry. Every model call goes through a redacting wrapper (default regex redactor for emails, phone numbers, Luhn-valid card numbers and IBANs; the Python version also accepts your own hook, which the Go port does not support yet), and an optional spend cap stops calls before they exceed it. API keys are read from the environment and never written to records or reports.
+Traces stay where you run the tool. There is no hosted component and no telemetry. Every model call goes through a redacting wrapper (default regex redactor for emails, phone numbers, Luhn-valid card numbers and IBANs), and an optional spend cap stops calls before they exceed it. API keys are read from the environment and never written to records or reports.
 
 ## Development
 
 ```bash
 make test        # Go tests (go test ./...): about 1 second, no network, no API key
 make vet         # gofmt and go vet
-make parity      # the demo with the Python CLI and the Go binary; fails on any difference
-make test-python # the Python tests (needs uv)
-make examples    # regenerate the synthetic data (a test fails if it is stale; needs uv)
+make examples    # regenerate the synthetic data (a test fails if it is stale; needs python3)
 ```
 
-## Go port
+## History
 
-The CLI was first written in Python (`src/evalmint/`, tests in `tests/`). The Go port in `cmd/evalmint` and `internal/` has the same commands, flags, exit codes, stdout lines and files, and reads and writes the same JSON shapes with the same key order. Each Python test has a Go counterpart. `scripts/parity.sh` runs the demo above with both implementations into separate directories and compares exit codes, stdout and stderr, pass and fail per case, every number in `summary.json`, and the gate verdict and failing rules; it also requires every output file to be byte-identical. The Python version remains the reference until parity is accepted, then it goes.
+The CLI was first written in Python and ported to Go on 23 Nov 2026. Before the Python version was removed, a parity script ran the demo with both and required byte-identical output files, exit codes and terminal output; every Python test has a Go counterpart. User regexes in checks run on Go's RE2 engine: no lookarounds or backreferences, and `\w`, `\d` and `\b` match ASCII only.
 
-Known differences, all on input the demo never produces: custom redact hooks (`[redact] hook`) name Python functions and are rejected; user regexes in checks run on Go's RE2 engine, so lookarounds and backreferences are invalid and `\w`, `\d` and `\b` match ASCII only; TOML syntax errors and argparse-style usage messages are worded differently; malformed input that makes the Python version crash with a traceback is a clean `error:` line with exit code 2 in Go.
+## Licence
 
 Functional Source License 1.1 with an Apache 2.0 future licence (FSL-1.1-ALv2), see LICENSE.md. You can read, run, modify and use it for any purpose except offering a competing product or service; each version becomes Apache 2.0 two years after its release.
