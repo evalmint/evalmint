@@ -233,7 +233,7 @@ func TestRenderListsFailingCases(t *testing.T) {
 func TestConfigValidation(t *testing.T) {
 	for _, tc := range []struct{ bad, msg string }{
 		{"[gate.absolute]\nmin_pass_rat = 0.8\n", "unknown key 'min_pass_rat' in [gate.absolute]"},
-		{"[gate.absolut]\n", "unknown section [gate.absolut]"},
+		{"[gate.absolut]\n", "[gate.absolut]"},
 		{"[gates]\nx = 1\n", "unknown section [gates]"},
 		{"[gate.floors]\nsafety = 2\n", "between 0 and 1"},
 		{"[gate.absolute]\nmin_pass_rate = \"high\"\n", "min_pass_rate"},
@@ -277,6 +277,28 @@ func TestUnchangedPassRateShowsPlusZero(t *testing.T) {
 	for _, r := range first(eval(t, suite("c1"), suite("c1"), cfg(), nil, nil)) {
 		if r.Rule == "pass rate vs baseline" && !strings.Contains(r.Detail, "(+0.0 pp") {
 			t.Errorf("detail = %q", r.Detail)
+		}
+	}
+}
+
+func TestMaxOffTraceRule(t *testing.T) {
+	cand := suite()
+	cand[3].OffTrace, cand[5].OffTrace = true, true
+	rules, notes := eval(t, suite(), cand, cfg(), nil, nil)
+	if len(failed(rules)) != 0 || len(notes) != 1 || !strings.Contains(notes[0], "2 off-trace case(s)") || !strings.Contains(notes[0], "c3, c5") {
+		t.Errorf("report only: failed %v notes %v", failed(rules), notes)
+	}
+	for _, tc := range []struct {
+		max  string
+		fail bool
+	}{{"1", true}, {"2", false}} {
+		c, err := config.Parse("[gate]\nmax_off_trace = " + tc.max + "\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules, notes := eval(t, suite(), cand, c.Gate, nil, nil)
+		if got := hasAll(failed(rules), "off-trace cases"); got != tc.fail || len(notes) != 0 {
+			t.Errorf("max %s: failed %v notes %v", tc.max, failed(rules), notes)
 		}
 	}
 }

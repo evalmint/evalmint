@@ -1,5 +1,9 @@
 # evalmint configuration. Unknown keys are errors, so a typo cannot switch a rule off.
 
+[gate]
+# max_off_trace = 0           # block when more cases than this call a tool with no recorded result
+                              # (absent: off-trace cases are reported, never blocked)
+
 [gate.absolute]
 min_pass_rate = 0.80          # candidate must pass at least 80% of cases
 max_p95_latency_ms = 30000

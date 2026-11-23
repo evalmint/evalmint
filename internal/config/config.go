@@ -49,6 +49,9 @@ type Gate struct {
 		Tag string `toml:"tag"`
 	} `toml:"critical"`
 	Grader Grader `toml:"grader"`
+	// MaxOffTrace blocks when more candidate cases than this went off-trace (called a
+	// tool with no matching fixture). Absent means report only.
+	MaxOffTrace *float64 `toml:"max_off_trace"`
 }
 
 // Switch is the [switch] section.
@@ -97,7 +100,7 @@ func unknown(k toml.Key) error {
 	case "":
 		return errf("unknown section [%s]; known: gate, project, redact, run, switch", k[0])
 	case "gate":
-		return errf("unknown section [%s]", k)
+		return errf("unknown section or key [%s]", k)
 	}
 	return errf("unknown key '%s' in [%s]", k[len(k)-1], parent)
 }

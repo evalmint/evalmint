@@ -102,6 +102,7 @@ var rules = []struct {
 	{"latency", latencyIncrease},
 	{"floors", floors},
 	{"critical", critical},
+	{"off_trace", offTrace},
 }
 
 func coverage(in *input) []Rule {
@@ -246,6 +247,39 @@ func critical(in *input) []Rule {
 	return one(name, true, "%d cases", n)
 }
 
+func offTraceIDs(records []*schema.RunRecord) []string {
+	var ids []string
+	for _, r := range records {
+		if r.OffTrace {
+			ids = append(ids, r.CaseID)
+		}
+	}
+	return ids
+}
+
+func offTrace(in *input) []Rule {
+	m := in.g.MaxOffTrace
+	if m == nil {
+		return nil
+	}
+	ids := offTraceIDs(in.cand)
+	detail := fmt.Sprintf("%d (max %s)", len(ids), num(*m))
+	if len(ids) > 0 {
+		detail += ": " + join10(ids)
+	}
+	return []Rule{{"off-trace cases", float64(len(ids)) <= *m, detail}}
+}
+
+// offTraceNote reports off-trace cases when no max_off_trace rule judges them.
+func offTraceNote(cand []*schema.RunRecord, g config.Gate) []string {
+	ids := offTraceIDs(cand)
+	if len(ids) == 0 || g.MaxOffTrace != nil {
+		return nil
+	}
+	return []string{fmt.Sprintf("%d off-trace case(s) called a tool with no matching fixture (report only; "+
+		"set [gate] max_off_trace to block): %s", len(ids), join10(ids))}
+}
+
 func graderNote(cand []*schema.RunRecord, calib *Calibration, trust bool) []string {
 	var ids []string
 	for _, r := range cand {
@@ -265,7 +299,7 @@ func graderNote(cand []*schema.RunRecord, calib *Calibration, trust bool) []stri
 }
 
 // Evaluate returns the rules and notes. skip drops rule groups by name
-// ("coverage", "absolute", "cost", "relative", "latency", "floors", "critical").
+// ("coverage", "absolute", "cost", "relative", "latency", "floors", "critical", "off_trace").
 func Evaluate(base, cand []*schema.RunRecord, g config.Gate, calib *Calibration, skip map[string]bool) ([]Rule, []string) {
 	trust := GraderTrusted(calib, g.Grader)
 	in := &input{g: g, base: Effective(base, trust), cand: Effective(cand, trust), rawBase: base}
@@ -276,7 +310,7 @@ func Evaluate(base, cand []*schema.RunRecord, g config.Gate, calib *Calibration,
 			out = append(out, r.fn(in)...)
 		}
 	}
-	return out, graderNote(cand, calib, trust)
+	return out, append(graderNote(cand, calib, trust), offTraceNote(cand, g)...)
 }
 
 // Blocked reports whether any rule failed.
