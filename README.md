@@ -27,7 +27,7 @@ Run everything at once with `make demo`, or step by step:
 # imported 60 traces (66 tool calls) from examples/traces.jsonl -> demo/traces.jsonl; 0 skipped; redacted
 ```
 
-**2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way, whatever its language (the toy agent happens to be a Python script). The command runs through `sh -c`, so quoting, pipes and environment variables work as in a shell:
+**2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way, whatever its language (the toy agent happens to be a Python script). The command runs through `sh -c`, so quoting, pipes and environment variables work as in a shell. Tools are replayed, not run: each case carries the tool results recorded in its source trace, so a test run never issues a real refund (see [Tool replay](#tool-replay-no-real-side-effects)):
 
 ```bash
 ./evalmint run --cases examples/cases.jsonl --command "python3 examples/toy_agent.py" \
@@ -41,7 +41,10 @@ Run everything at once with `make demo`, or step by step:
 AGENT_VERSION=v2 ./evalmint run --cases examples/cases.jsonl --command "python3 examples/toy_agent.py" \
   --out demo/runs/pr-42 --config evalmint.toml
 # pr-42: 13/27 passed (48%); ...
+# note: 4 case(s) went off-trace: the agent called a tool with no matching fixture.
 ```
+
+v2 calls `create_refund` where the recorded run escalated, so there is no recorded result for that call: the toy agent gets an error result instead of issuing the refund, and evalmint marks those 4 cases off-trace.
 
 **4. Gate the PR against main:**
 
@@ -70,7 +73,7 @@ Gating main against itself passes and exits 0. You can also score the recorded p
 | Command | What it does |
 |---|---|
 | `evalmint import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
-| `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR [--timeout S]` | Validate every check, then run every case, score it, write `records.jsonl` and `summary.json`. `CMD` runs through `sh -c`. `--timeout` (or `[run] timeout_s`, default 60) is seconds per case and must be greater than 0; 0 is an error, not "no timeout". |
+| `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR [--timeout S] [--tools replay\|live]` | Validate every check, then run every case, score it, write `records.jsonl` and `summary.json`. `CMD` runs through `sh -c`. `--timeout` (or `[run] timeout_s`, default 60) is seconds per case and must be greater than 0; 0 is an error, not "no timeout". `--tools` defaults to `replay` when any case has `tool_fixtures`, else `live`. |
 | `evalmint gate --baseline DIR --candidate DIR [--config evalmint.toml] [--calibration FILE]` | Compare two runs. Exit 0 PASS, 1 BLOCKED, 2 usage or config error. |
 
 Coming in weeks 1 to 3: `generate` (LLM-proposed cases from traces, deduplicated and clustered), `label` and `calibrate` (grader agreement and Cohen's kappa on about 20 labelled cases), `switch` (weekly model comparison), more importers (OpenTelemetry GenAI, Langfuse, LangSmith) and a GitHub Action.
@@ -87,20 +90,50 @@ One agent run per line. Only `id`, `input` and `output` are required; common ali
 
 ## Cases and checks
 
-A case replays one request and lists deterministic checks; a `rubric` adds one criterion for the LLM grader. Cases tagged `critical` must always pass.
+A case replays one request and lists deterministic checks; a `rubric` adds one criterion for the LLM grader. Cases tagged `critical` must always pass. `tool_fixtures` holds the tool calls of the source trace (name, arguments, recorded result); `generate` fills it in.
 
 ```json
 {"id": "refund-escalation-001", "input": "I want a refund for BK-3181.", "category": "refund_escalation",
  "checks": [{"type": "tool_order", "names": ["lookup_booking", "escalate_to_human"]},
             {"type": "tool_not_called", "name": "create_refund"}],
+ "tool_fixtures": [{"name": "lookup_booking", "args": {"booking_id": "BK-3181"}, "result": "{...}"},
+                   {"name": "escalate_to_human", "args": {"reason": "refund_over_limit", "booking_id": "BK-3181"}, "result": "{...}"}],
  "tags": ["critical"], "status": "approved", "source_trace_ids": ["tr-0030"]}
 ```
 
 Every check is validated before the first case runs, so a bad regex or a missing parameter stops the run with exit code 2 before the agent is called. Check types: `contains`, `not_contains`, `regex`, `not_regex`, `equals`, `tool_called` (optional argument subset; strings compare without case, and a bool never equals a number), `tool_not_called`, `tool_order`, `max_tool_calls`, `number` (with tolerance), `json_valid`, `json_keys`, `max_length`, `refusal`, `no_refusal`, `max_latency_ms`, `max_cost_usd`. An unknown check type is an error, never a silent pass.
 
+## Tool replay (no real side effects)
+
+A command target runs your real agent, and your real agent calls real tools. A test run must never refund a customer or page a person, so in replay mode (the default when cases have fixtures) evalmint and the agent follow this contract:
+
+- evalmint sets `EVALMINT_TOOLS=replay` and adds `tool_fixtures` to the case on stdin: `{"case_id", "input", "tool_fixtures": [{"name", "args", "result"}]}`.
+- The agent answers each tool call from the fixture whose `name` and `args` match exactly. If none matches, it does not run the tool: it returns an error result to its model and carries on.
+- The agent reports every call in `tool_calls` as usual, including the unmatched ones.
+- evalmint marks a record `"off_trace": true` when a reported call has no matching fixture (same name, exactly the same arguments; a bool never equals a number). `summary.json` counts off-trace cases and `gate.md` lists them. They block only when `[gate] max_off_trace` is set and exceeded.
+
+`--tools live` sets `EVALMINT_TOOLS=live`, sends no fixtures and lets the agent run real tools, for example against a staging environment. Scoring recorded outputs (`--traces`) runs no agent and is unaffected.
+
+A tool wrapper that honours the contract, in Python:
+
+```python
+import json, os
+FIXTURES = None  # set from the case: case.get("tool_fixtures", []) when EVALMINT_TOOLS == "replay"
+
+def call_tool(name, args, real_tool):
+    if os.environ.get("EVALMINT_TOOLS") != "replay":
+        return real_tool(**args), False
+    for f in FIXTURES:
+        if f["name"] == name and f["args"] == args:
+            return f["result"], False
+    return json.dumps({"error": f"no recorded result for {name}"}), True  # (result, is_error)
+```
+
+`examples/toy_agent.py` uses the same pattern.
+
 ## Gate configuration
 
-All thresholds live in `evalmint.toml` (see the commented file in this repo): absolute minimums, drops relative to the baseline (counted in cases for small categories), per-category floors, a `critical` tag, and the grader calibration thresholds. Unknown keys are errors, so a typo cannot silently switch a rule off. Without a calibration file, failures found only by the LLM grader are reported as advisory and do not block.
+All thresholds live in `evalmint.toml` (see the commented file in this repo): absolute minimums, drops relative to the baseline (counted in cases for small categories), per-category floors, a `critical` tag, the grader calibration thresholds, and `[gate] max_off_trace` (absent by default: off-trace cases are reported, not blocked). Unknown keys are errors, so a typo cannot silently switch a rule off. Without a calibration file, failures found only by the LLM grader are reported as advisory and do not block.
 
 ## Privacy
 
