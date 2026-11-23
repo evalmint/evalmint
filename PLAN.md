@@ -2,7 +2,7 @@
 
 Written 2026-11-22. Local only: no remote, no publishing, no paid services.
 
-Name decided 22 Nov 2026: Evalmint (domain evalmint.ai). Python package `evalmint`, CLI `evalmint`.
+Name decided 22 Nov 2026: Evalmint (domain evalmint.dev). Python package `evalmint`, CLI `evalmint`.
 
 ## 1. What v1 does
 
