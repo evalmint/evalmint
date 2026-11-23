@@ -6,15 +6,16 @@
 package generate
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/smartywak/evalmint/internal/checks"
 	"github.com/smartywak/evalmint/internal/llm"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
@@ -27,12 +28,12 @@ Only write checks that the shown trace output satisfies, unless the trace is mar
 Return JSON: {"cases": [{"input", "category", "checks", "rubric", "source_trace_ids"}]}.`
 
 // CasesSchema is the JSON schema sent with each proposal call.
-func CasesSchema() *pyc.Object {
-	return pyc.NewObject(
-		"type", "object",
-		"properties", pyc.NewObject("cases", pyc.NewObject("type", "array", "items", pyc.NewObject("type", "object"))),
-		"required", []any{"cases"},
-	)
+func CasesSchema() llm.Schema {
+	return llm.Schema{
+		"type":       "object",
+		"properties": map[string]any{"cases": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}},
+		"required":   []any{"cases"},
+	}
 }
 
 // Signature is the tool-call signature used to stratify sampling: the ordered tool
@@ -95,19 +96,30 @@ func StratifiedSample(traces []*schema.Trace, limit int) []*schema.Trace {
 func FormatTraces(traces []*schema.Trace) string {
 	rows := make([]string, len(traces))
 	for i, t := range traces {
-		calls := make([]any, len(t.ToolCalls))
-		for k, c := range t.ToolCalls {
-			calls[k] = pyc.NewObject("name", c.Name, "arguments", c.Arguments, "error", c.Error)
+		type call struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+			Error     bool           `json:"error"`
 		}
-		rows[i] = pyc.DumpsUnicode(pyc.NewObject("id", t.ID, "input", t.Input, "output", t.Output, "tool_calls", calls))
+		row := struct {
+			ID        string `json:"id"`
+			Input     string `json:"input"`
+			Output    string `json:"output"`
+			ToolCalls []call `json:"tool_calls"`
+		}{t.ID, t.Input, t.Output, []call{}}
+		for _, c := range t.ToolCalls {
+			row.ToolCalls = append(row.ToolCalls, call{c.Name, c.Arguments, c.Error})
+		}
+		b, _ := schema.Marshal(row)
+		rows[i] = string(b)
 	}
 	return strings.Join(rows, "\n")
 }
 
 // Propose asks the model for raw case proposals, one call per batch. It returns the
 // proposals and one error message per unusable batch. A client error stops the run.
-func Propose(traces []*schema.Trace, client llm.Client, batchSize int) ([]*pyc.Object, []string, error) {
-	proposals := []*pyc.Object{}
+func Propose(traces []*schema.Trace, client llm.Client, batchSize int) ([]map[string]any, []string, error) {
+	proposals := []map[string]any{}
 	errs := []string{}
 	for i := 0; i < len(traces); i += batchSize {
 		batch := traces[i:min(i+batchSize, len(traces))]
@@ -121,7 +133,7 @@ func Propose(traces []*schema.Trace, client llm.Client, batchSize int) ([]*pyc.O
 			continue
 		}
 		for _, p := range items {
-			if o, ok := p.(*pyc.Object); ok {
+			if o, ok := p.(map[string]any); ok {
 				proposals = append(proposals, o)
 			}
 		}
@@ -134,25 +146,71 @@ func casesList(r llm.Response) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	obj, ok := data.(*pyc.Object)
-	if !ok {
-		return nil, errors.New("missing 'cases' list")
-	}
-	v, ok := obj.Get("cases")
-	if !ok {
-		return nil, errors.New("'cases'") // str(KeyError('cases'))
-	}
-	items, ok := v.([]any)
+	obj, _ := data.(map[string]any)
+	items, ok := obj["cases"].([]any)
 	if !ok {
 		return nil, errors.New("missing 'cases' list")
 	}
 	return items, nil
 }
 
+// toCase turns proposal n into a draft case and validates it and its checks.
+func toCase(p map[string]any, n int) (*schema.Case, error) {
+	where := fmt.Sprintf("proposal %d", n)
+	p = maps.Clone(p)
+	if id, _ := p["id"].(string); id == "" {
+		p["id"] = fmt.Sprintf("gen-%03d", n)
+	}
+	p["status"], p["label"] = "draft", nil
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", where, err)
+	}
+	c, err := schema.Parse[schema.Case](b, where)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range c.Checks {
+		if err := checks.ValidateSpec(spec); err != nil {
+			return nil, fmt.Errorf("%s: %w", where, err)
+		}
+	}
+	return c, nil
+}
+
+// selfCheck runs the case's checks against its source trace when that trace is known
+// and not flagged as a failure.
+func selfCheck(c *schema.Case, n int, byID map[string]*schema.Trace) error {
+	var src *schema.Trace
+	for _, id := range c.SourceTraceIDs {
+		if src = byID[id]; src != nil {
+			break
+		}
+	}
+	if src == nil || src.Metadata["failure"] == true {
+		return nil
+	}
+	obs := checks.Observation{Output: src.Output, ToolCalls: src.ToolCalls, LatencyMs: src.LatencyMs, CostUSD: src.CostUSD}
+	results, err := checks.Run(c.Checks, obs)
+	if err != nil {
+		return err
+	}
+	var bad []string
+	for _, r := range results {
+		if !r.Passed {
+			bad = append(bad, r.Check)
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("proposal %d: fails its own source trace %s on %s", n, src.ID, strings.Join(bad, "; "))
+	}
+	return nil
+}
+
 // ValidateProposals schema-checks each proposal, rejects unknown checks, and drops cases
 // whose checks fail against their own source trace when that trace is not flagged as a
 // failure.
-func ValidateProposals(proposals []*pyc.Object, traces []*schema.Trace) ([]*schema.Case, []string) {
+func ValidateProposals(proposals []map[string]any, traces []*schema.Trace) ([]*schema.Case, []string) {
 	byID := map[string]*schema.Trace{}
 	for _, t := range traces {
 		byID[t.ID] = t
@@ -160,57 +218,13 @@ func ValidateProposals(proposals []*pyc.Object, traces []*schema.Trace) ([]*sche
 	cases := []*schema.Case{}
 	rejected := []string{}
 	for n, p := range proposals {
-		p = p.Copy()
-		if !pyc.Truthy(p.GetOr("id", nil)) {
-			p.Set("id", fmt.Sprintf("gen-%03d", n))
-		}
-		p.Set("status", "draft")
-		p.Set("label", nil)
-		c, err := schema.CaseFrom(p, fmt.Sprintf("proposal %d", n))
+		c, err := toCase(p, n)
 		if err == nil {
-			for _, spec := range c.Checks {
-				if err = checks.ValidateSpec(spec); err != nil {
-					break
-				}
-			}
+			err = selfCheck(c, n, byID)
 		}
 		if err != nil {
 			rejected = append(rejected, err.Error())
 			continue
-		}
-		var src *schema.Trace
-		for _, id := range c.SourceTraceIDs {
-			if s, ok := id.(string); ok {
-				if t, ok := byID[s]; ok {
-					src = t
-					break
-				}
-			}
-		}
-		if src != nil && !pyc.Truthy(src.Metadata.GetOr("failure", nil)) {
-			var lat, cost any
-			if src.LatencyMs != nil {
-				lat = *src.LatencyMs
-			}
-			if src.CostUSD != nil {
-				cost = *src.CostUSD
-			}
-			obs := checks.Observation{Output: src.Output, ToolCalls: src.ToolCallObjects(), LatencyMs: lat, CostUSD: cost}
-			results, err := checks.Run(c.Checks, obs)
-			if err != nil {
-				rejected = append(rejected, err.Error())
-				continue
-			}
-			var bad []string
-			for _, r := range results {
-				if !r.Passed {
-					bad = append(bad, r.Check)
-				}
-			}
-			if len(bad) > 0 {
-				rejected = append(rejected, fmt.Sprintf("proposal %d: fails its own source trace %s on %s", n, src.ID, pyc.Repr(bad)))
-				continue
-			}
 		}
 		cases = append(cases, c)
 	}
@@ -225,7 +239,7 @@ var (
 
 // NormalizeInput lowercases, collapses ids and numbers to <id> and keeps word tokens.
 func NormalizeInput(text string) string {
-	t := pyc.Lower(text)
+	t := strings.ToLower(text)
 	t = idRE.ReplaceAllString(t, "<id>")
 	return strings.Join(wordRE.FindAllString(t, -1), " ")
 }
@@ -321,7 +335,7 @@ func DedupAndTrim(cases []*schema.Case, threshold float64, perCluster, target in
 		}
 	}
 	for i, c := range out {
-		slug := strings.Trim(slugRE.ReplaceAllString(pyc.Lower(c.Category), "-"), "-")
+		slug := strings.Trim(slugRE.ReplaceAllString(strings.ToLower(c.Category), "-"), "-")
 		if slug == "" {
 			slug = "case"
 		}
@@ -337,7 +351,7 @@ type Options struct {
 	Target    int
 }
 
-// DefaultOptions are the Python defaults (sample 300, batch 25, target 100).
+// DefaultOptions are sample 300, batch 25, target 100.
 var DefaultOptions = Options{Sample: 300, BatchSize: 25, Target: 100}
 
 // Cases runs the whole pipeline: sample, propose, validate, dedup and trim.

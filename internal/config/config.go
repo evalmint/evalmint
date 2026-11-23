@@ -1,217 +1,122 @@
 // Package config loads evalmint.toml. Unknown keys are errors, so a typo cannot silently
-// switch a gate rule off. Tables keep their document order, as Python's tomllib does,
-// because the gate reports per-category floors in that order.
+// switch a gate rule off. A rule whose key is absent is off.
 package config
 
 import (
 	"errors"
 	"fmt"
 	"os"
-	"sort"
 	"strings"
-	"time"
 
 	"github.com/BurntSushi/toml"
-
-	"github.com/smartywak/evalmint/internal/pyc"
 )
 
-// Error is a configuration error (Python's ConfigError).
+// Error is a configuration error.
 type Error struct{ Msg string }
 
 func (e *Error) Error() string { return e.Msg }
 
 func errf(format string, a ...any) *Error { return &Error{Msg: fmt.Sprintf(format, a...)} }
 
-type section struct {
-	name    string
-	allowed []string // nil means free-form
+// Absolute holds the [gate.absolute] limits on the candidate alone.
+type Absolute struct {
+	MinPassRate     *float64 `toml:"min_pass_rate"`
+	MaxP95LatencyMs *float64 `toml:"max_p95_latency_ms"`
+	MaxMeanCostUSD  *float64 `toml:"max_mean_cost_usd"`
 }
 
-// schema keeps the Python dict order, which decides which error is reported first.
-var schema = []section{
-	{"gate.absolute", []string{"min_pass_rate", "max_p95_latency_ms", "max_mean_cost_usd"}},
-	{"gate.relative", []string{"max_pass_rate_drop_pp", "max_category_cases_lost", "max_newly_failing",
-		"max_cost_increase_pct", "max_p95_latency_increase_pct"}},
-	{"gate.floors", nil},
-	{"gate.critical", []string{"tag"}},
-	{"gate.grader", []string{"min_agreement", "min_kappa"}},
-	{"redact", []string{"hook", "on_import"}},
-	{"switch", []string{"min_savings_pct", "min_speedup_pct", "wait_gap_pp"}},
-	{"run", []string{"timeout_s", "only_approved"}},
+// Relative holds the [gate.relative] limits, candidate against baseline.
+type Relative struct {
+	MaxPassRateDropPP        *float64 `toml:"max_pass_rate_drop_pp"`
+	MaxCategoryCasesLost     *float64 `toml:"max_category_cases_lost"`
+	MaxNewlyFailing          *float64 `toml:"max_newly_failing"`
+	MaxCostIncreasePct       *float64 `toml:"max_cost_increase_pct"`
+	MaxP95LatencyIncreasePct *float64 `toml:"max_p95_latency_increase_pct"`
 }
 
-var top = []string{"gate", "project", "redact", "run", "switch"}
-
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
+// Grader holds the [gate.grader] calibration thresholds.
+type Grader struct {
+	MinAgreement *float64 `toml:"min_agreement"`
+	MinKappa     *float64 `toml:"min_kappa"`
 }
 
-func sortedCopy(list []string) []string {
-	out := append([]string(nil), list...)
-	sort.Strings(out)
-	return out
+// Gate is the [gate] section.
+type Gate struct {
+	Absolute Absolute           `toml:"absolute"`
+	Relative Relative           `toml:"relative"`
+	Floors   map[string]float64 `toml:"floors"`
+	Critical struct {
+		Tag string `toml:"tag"`
+	} `toml:"critical"`
+	Grader Grader `toml:"grader"`
 }
 
-// Validate checks section and key names and the floor values.
-func Validate(cfg *pyc.Object) error {
-	for _, k := range cfg.Keys() {
-		if !contains(top, k) {
-			return errf("unknown section [%s]; known: %s", k, strings.Join(top, ", "))
+// Switch is the [switch] section.
+type Switch struct {
+	MinSavingsPct *float64 `toml:"min_savings_pct"`
+	MinSpeedupPct *float64 `toml:"min_speedup_pct"`
+	WaitGapPP     *float64 `toml:"wait_gap_pp"`
+}
+
+// Config is the whole file.
+type Config struct {
+	Project map[string]any `toml:"project"`
+	Gate    Gate           `toml:"gate"`
+	Redact  struct {
+		Hook     string `toml:"hook"`
+		OnImport bool   `toml:"on_import"`
+	} `toml:"redact"`
+	Switch Switch `toml:"switch"`
+	Run    struct {
+		TimeoutS     *float64 `toml:"timeout_s"`
+		OnlyApproved bool     `toml:"only_approved"`
+	} `toml:"run"`
+}
+
+// Parse decodes and validates TOML text.
+func Parse(text string) (*Config, error) {
+	c := &Config{}
+	md, err := toml.Decode(text, c)
+	if err != nil {
+		return nil, &Error{err.Error()}
+	}
+	if keys := md.Undecoded(); len(keys) > 0 {
+		return nil, unknown(keys[0])
+	}
+	for cat, v := range c.Gate.Floors {
+		if v < 0 || v > 1 {
+			return nil, errf("[gate.floors] %s must be a pass rate between 0 and 1", cat)
 		}
 	}
-	if gate := cfg.Obj("gate"); gate != nil {
-		for _, k := range gate.Keys() {
-			found := false
-			for _, s := range schema {
-				if s.name == "gate."+k {
-					found = true
-				}
-			}
-			if !found {
-				return errf("unknown section [gate.%s]", k)
-			}
-		}
+	return c, nil
+}
+
+func unknown(k toml.Key) error {
+	parent := strings.Join(k[:len(k)-1], ".")
+	switch parent {
+	case "":
+		return errf("unknown section [%s]; known: gate, project, redact, run, switch", k[0])
+	case "gate":
+		return errf("unknown section [%s]", k)
 	}
-	for _, s := range schema {
-		var node any = cfg
-		for _, part := range strings.Split(s.name, ".") {
-			if o, ok := node.(*pyc.Object); ok {
-				node = o.GetOr(part, pyc.NewObject())
-			} else {
-				node = pyc.NewObject()
-			}
-		}
-		obj, ok := node.(*pyc.Object)
-		if !ok {
-			return errf("[%s] must be a table", s.name)
-		}
-		if s.name == "gate.floors" {
-			for _, cat := range obj.Keys() {
-				v, _ := obj.Get(cat)
-				_, isBool := v.(bool)
-				f, isNum := pyc.Number(v)
-				if !(isNum || isBool) || !(f >= 0 && f <= 1) {
-					return errf("[gate.floors] %s must be a pass rate between 0 and 1", cat)
-				}
-			}
-			continue
-		}
-		for _, key := range obj.Keys() {
-			if s.allowed != nil && !contains(s.allowed, key) {
-				return errf("unknown key '%s' in [%s]; known: %s", key, s.name, strings.Join(sortedCopy(s.allowed), ", "))
-			}
-		}
-	}
-	return nil
+	return errf("unknown key '%s' in [%s]", k[len(k)-1], parent)
 }
 
 // Load reads and validates a config file. An empty path means no config.
-func Load(path string) (*pyc.Object, error) {
+func Load(path string) (*Config, error) {
 	if path == "" {
-		return pyc.NewObject(), nil
+		return &Config{}, nil
 	}
-	p := pyc.Path(path)
 	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, errf("config file %s not found", p)
-		}
-		return nil, &pyc.FileError{Err: err, Name: path}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errf("config file %s not found", path)
 	}
-	cfg, err := Parse(string(b))
-	if err != nil {
-		return nil, errf("%s: %v", p, err)
-	}
-	if err := Validate(cfg); err != nil {
-		return nil, err
-	}
-	return cfg, nil
-}
-
-// Parse decodes TOML text into ordered objects.
-func Parse(text string) (*pyc.Object, error) {
-	raw := map[string]any{}
-	md, err := toml.Decode(text, &raw)
 	if err != nil {
 		return nil, err
 	}
-	root := pyc.NewObject()
-	for _, key := range md.Keys() {
-		node := root
-		var cur any = raw
-		for i, part := range key {
-			m, ok := cur.(map[string]any)
-			if !ok {
-				break
-			}
-			cur = m[part]
-			if sub, isTable := cur.(map[string]any); isTable {
-				child := node.Obj(part)
-				if child == nil {
-					child = pyc.NewObject()
-					node.Set(part, child)
-				}
-				node = child
-				_ = sub
-				continue
-			}
-			if i == len(key)-1 {
-				node.Set(part, convert(cur))
-			}
-			break
-		}
+	c, err := Parse(string(b))
+	if err != nil {
+		return nil, errf("%s: %v", path, err)
 	}
-	fill(root, raw)
-	return root, nil
-}
-
-// fill adds anything md.Keys() did not list (defensive; values keep sorted order).
-func fill(o *pyc.Object, m map[string]any) {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if sub, ok := m[k].(map[string]any); ok {
-			child := o.Obj(k)
-			if child == nil {
-				child = pyc.NewObject()
-				o.Set(k, child)
-			}
-			fill(child, sub)
-		} else if !o.Has(k) {
-			o.Set(k, convert(m[k]))
-		}
-	}
-}
-
-func convert(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		o := pyc.NewObject()
-		fill(o, x)
-		return o
-	case []map[string]any:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = convert(e)
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = convert(e)
-		}
-		return out
-	case time.Time:
-		return x.Format(time.RFC3339Nano)
-	}
-	return v
+	return c, nil
 }

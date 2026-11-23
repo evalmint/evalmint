@@ -2,25 +2,25 @@
 //
 //   - Replay scores outputs already recorded in traces (nightly checks on production
 //     traffic, or scoring the production baseline itself).
-//   - Command runs the team's own agent as a subprocess: one JSON object on stdin
+//   - Command runs the team's own agent through sh -c: one JSON object on stdin
 //     ({"case_id", "input"}), one JSON object on stdout ({"output", "tool_calls",
-//     optional "latency_ms", "cost_usd", "model"}). Language-agnostic, and it exercises
-//     the real agent code.
-//   - Model adapters for the switch comparison arrive in week 3 behind the same interface.
+//     optional "latency_ms", "cost_usd"}). Language-agnostic, and it exercises the real
+//     agent code.
+//   - Model adapters for the switch comparison arrive later behind the same interface.
 package targets
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
+	"strings"
 	"time"
 
 	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
@@ -36,40 +36,40 @@ type Target interface {
 	Run(c *schema.Case) Result
 }
 
-func empty(err string) Result {
-	return Result{Obs: checks.Observation{Output: "", ToolCalls: []any{}}, Error: err}
+func failed(err string) Result {
+	return Result{Obs: checks.Observation{ToolCalls: []schema.ToolCall{}}, Error: err}
 }
 
-// ObsFrom builds an observation from an agent's JSON reply. fallbackLatency (wall time)
-// is used only when the reply has no "latency_ms" key.
-func ObsFrom(v any, fallbackLatency any) (checks.Observation, error) {
-	d, ok := v.(*pyc.Object)
-	if !ok {
-		return checks.Observation{}, fmt.Errorf("'%s' object has no attribute 'get'", pyc.TypeName(v))
+// reply is what an agent prints on stdout.
+type reply struct {
+	Output    *string           `json:"output"`
+	ToolCalls []schema.ToolCall `json:"tool_calls"`
+	LatencyMs *float64          `json:"latency_ms"`
+	CostUSD   *float64          `json:"cost_usd"`
+}
+
+// ObsFrom builds an observation from an agent's JSON reply. wallMs is used when the
+// reply has no latency_ms.
+func ObsFrom(stdout []byte, wallMs float64) (checks.Observation, error) {
+	var r reply
+	if err := json.Unmarshal(stdout, &r); err != nil {
+		return checks.Observation{}, err
 	}
-	out, ok := d.GetOr("output", nil).(string)
-	if !ok {
+	if r.Output == nil {
 		return checks.Observation{}, errors.New("'output' must be a string")
 	}
-	callsV := d.GetOr("tool_calls", nil)
-	if !pyc.Truthy(callsV) {
-		callsV = []any{}
+	if r.ToolCalls == nil {
+		r.ToolCalls = []schema.ToolCall{}
 	}
-	calls, ok := callsV.([]any)
-	if !ok {
-		return checks.Observation{}, errors.New("'tool_calls' must be a list")
-	}
-	lat := d.GetOr("latency_ms", fallbackLatency)
-	cost := d.GetOr("cost_usd", nil)
-	for _, f := range []struct {
-		key string
-		v   any
-	}{{"latency_ms", lat}, {"cost_usd", cost}} {
-		if f.v != nil && !pyc.IsNumber(f.v) {
-			return checks.Observation{}, fmt.Errorf("'%s' must be a number", f.key)
+	for i, c := range r.ToolCalls {
+		if c.Name == "" {
+			return checks.Observation{}, fmt.Errorf("tool_calls[%d] has no name", i)
 		}
 	}
-	return checks.Observation{Output: out, ToolCalls: calls, LatencyMs: lat, CostUSD: cost}, nil
+	if r.LatencyMs == nil {
+		r.LatencyMs = &wallMs
+	}
+	return checks.Observation{Output: *r.Output, ToolCalls: r.ToolCalls, LatencyMs: r.LatencyMs, CostUSD: r.CostUSD}, nil
 }
 
 // Replay scores recorded traces: by source trace id first, then by identical input.
@@ -83,9 +83,7 @@ func NewReplay(traces []*schema.Trace) *Replay {
 	r := &Replay{byID: map[string]*schema.Trace{}, byInput: map[string]*schema.Trace{}}
 	for _, t := range traces {
 		r.byID[t.ID] = t
-	}
-	for _, t := range traces {
-		k := pyc.Strip(t.Input)
+		k := strings.TrimSpace(t.Input)
 		if _, ok := r.byInput[k]; !ok {
 			r.byInput[k] = t
 		}
@@ -98,53 +96,36 @@ func (r *Replay) Name() string { return "replay" }
 
 // Run returns the recorded output for c.
 func (r *Replay) Run(c *schema.Case) Result {
-	var t *schema.Trace
+	t := r.byInput[strings.TrimSpace(c.Input)]
 	for _, id := range c.SourceTraceIDs {
-		if s, ok := id.(string); ok {
-			if tr, ok := r.byID[s]; ok {
-				t = tr
-				break
-			}
+		if tr, ok := r.byID[id]; ok {
+			t = tr
+			break
 		}
 	}
 	if t == nil {
-		t = r.byInput[pyc.Strip(c.Input)]
+		return failed(fmt.Sprintf("no recorded trace for case '%s'", c.ID))
 	}
-	if t == nil {
-		return empty(fmt.Sprintf("no recorded trace for case '%s'", c.ID))
-	}
-	var lat, cost any
-	if t.LatencyMs != nil {
-		lat = *t.LatencyMs
-	}
-	if t.CostUSD != nil {
-		cost = *t.CostUSD
-	}
-	return Result{Obs: checks.Observation{Output: t.Output, ToolCalls: t.ToolCallObjects(), LatencyMs: lat, CostUSD: cost}}
+	return Result{Obs: checks.Observation{Output: t.Output, ToolCalls: t.ToolCalls, LatencyMs: t.LatencyMs, CostUSD: t.CostUSD}}
 }
 
-// Command runs an agent command per case.
+// Command runs an agent command per case through sh -c.
 type Command struct {
-	Argv     []string
-	Command  string
-	TimeoutS float64
-	Env      []string
+	Command string
+	Timeout time.Duration
+	Env     []string
 }
 
-// NewCommand splits command like shlex.split. extraEnv is added to the current environment.
-func NewCommand(command string, timeoutS float64, extraEnv map[string]string) (*Command, error) {
-	argv, err := pyc.ShlexSplit(command)
-	if err != nil {
-		return nil, err
-	}
-	if len(argv) == 0 {
+// NewCommand returns a command target. extraEnv is added to the current environment.
+func NewCommand(command string, timeout time.Duration, extraEnv map[string]string) (*Command, error) {
+	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("empty command")
 	}
 	env := os.Environ()
 	for k, v := range extraEnv {
 		env = append(env, k+"="+v)
 	}
-	return &Command{Argv: argv, Command: command, TimeoutS: timeoutS, Env: env}, nil
+	return &Command{Command: command, Timeout: timeout, Env: env}, nil
 }
 
 // Name is "command".
@@ -152,46 +133,35 @@ func (c *Command) Name() string { return "command" }
 
 // Run sends the case on stdin and parses the reply on stdout.
 func (c *Command) Run(cs *schema.Case) Result {
-	payload := pyc.DumpsDefault(pyc.NewObject("case_id", cs.ID, "input", cs.Input))
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.TimeoutS*float64(time.Second)))
+	payload, err := json.Marshal(map[string]any{"case_id": cs.ID, "input": cs.Input})
+	if err != nil {
+		return failed(err.Error())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Argv[0], c.Argv[1:]...)
+	cmd := exec.CommandContext(ctx, "sh", "-c", c.Command)
 	cmd.Env = c.Env
-	cmd.Stdin = bytes.NewBufferString(payload)
+	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = time.Second
 	start := time.Now()
-	err := cmd.Run()
-	wallMs := float64(time.Since(start).Nanoseconds()) / 1e6
+	err = cmd.Run()
+	wallMs := float64(time.Since(start).Microseconds()) / 1000
 	if ctx.Err() == context.DeadlineExceeded {
-		return empty(fmt.Sprintf("timed out after %ss", pyc.FormatG(c.TimeoutS)))
+		return failed(fmt.Sprintf("timed out after %v", c.Timeout))
 	}
 	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			return empty("could not start agent command: " + pyc.OSError(err, c.Argv[0]))
-		}
-		code := exitErr.ExitCode()
-		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			code = -int(ws.Signal())
-		}
-		tail := pyc.Slice(pyc.Strip(normalizeNewlines(pyc.ValidUTF8(stderr.String()))), -300, 1<<30)
-		return empty(fmt.Sprintf("exit code %d: %s", code, tail))
+		return failed(fmt.Sprintf("agent command failed (%v): %s", err, tail(stderr.String(), 300)))
 	}
-	text := normalizeNewlines(pyc.ValidUTF8(stdout.String()))
-	v, err := pyc.Loads(text)
+	obs, err := ObsFrom(stdout.Bytes(), wallMs)
 	if err != nil {
-		return empty("agent printed invalid JSON: " + err.Error())
-	}
-	obs, err := ObsFrom(v, wallMs)
-	if err != nil {
-		return empty("agent printed invalid JSON: " + err.Error())
+		return failed("agent printed invalid JSON: " + err.Error())
 	}
 	return Result{Obs: obs}
 }
 
-func normalizeNewlines(s string) string {
-	s = string(bytes.ReplaceAll([]byte(s), []byte("\r\n"), []byte("\n")))
-	return string(bytes.ReplaceAll([]byte(s), []byte("\r"), []byte("\n")))
+func tail(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	return string(r[max(0, len(r)-n):])
 }

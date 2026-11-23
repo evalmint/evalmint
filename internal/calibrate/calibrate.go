@@ -9,7 +9,6 @@ import (
 	"fmt"
 
 	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/run"
 	"github.com/smartywak/evalmint/internal/schema"
 )
@@ -64,7 +63,7 @@ type Score struct {
 	N            int
 	Agreement    float64
 	Kappa        float64
-	Confusion    *pyc.Object // human_<h>_grader_<g> -> count, in Python's key order
+	Confusion    map[string]int // human_<h>_grader_<g> -> count
 	LabelBalance map[string]int
 }
 
@@ -81,7 +80,7 @@ func ScoreLabels(human, grader []string) (Score, error) {
 			agree++
 		}
 	}
-	conf := pyc.NewObject()
+	conf := map[string]int{}
 	for _, h := range []string{"pass", "fail"} {
 		for _, g := range []string{"pass", "fail", "error"} {
 			n := 0
@@ -90,13 +89,13 @@ func ScoreLabels(human, grader []string) (Score, error) {
 					n++
 				}
 			}
-			conf.Set(fmt.Sprintf("human_%s_grader_%s", h, g), n)
+			conf[fmt.Sprintf("human_%s_grader_%s", h, g)] = n
 		}
 	}
-	s := Score{N: len(pairs), Kappa: pyc.RoundF(CohenKappa(pairs), 4), Confusion: conf,
+	s := Score{N: len(pairs), Kappa: run.Round(CohenKappa(pairs), 4), Confusion: conf,
 		LabelBalance: map[string]int{"pass": 0, "fail": 0}}
 	if len(pairs) > 0 {
-		s.Agreement = pyc.RoundF(float64(agree)/float64(len(pairs)), 4)
+		s.Agreement = run.Round(float64(agree)/float64(len(pairs)), 4)
 	}
 	for _, h := range human {
 		if h == "pass" || h == "fail" {
@@ -109,7 +108,7 @@ func ScoreLabels(human, grader []string) (Score, error) {
 // Item is one labelled case with the grader's verdict.
 type Item struct {
 	CaseID, Human, Grader string
-	Reason                any
+	Reason                string
 }
 
 // Result is the calibration report.
@@ -131,20 +130,20 @@ func Calibrate(items []Labelled, grader run.Grader) (Result, error) {
 	var rows []Item
 	for _, it := range items {
 		c := it.Case
-		if c.Label == nil || !c.HasRubric() {
+		if c.Label == "" || c.Rubric == "" {
 			continue
 		}
 		g, err := grader(c, it.Obs)
 		if err != nil {
 			return Result{}, err
 		}
-		v := "error"
-		if s, ok := g.GetOr("verdict", "error").(string); ok {
-			v = s
+		v := g.Verdict
+		if v == "" {
+			v = "error"
 		}
-		human = append(human, *c.Label)
+		human = append(human, c.Label)
 		verdicts = append(verdicts, v)
-		rows = append(rows, Item{CaseID: c.ID, Human: *c.Label, Grader: v, Reason: g.GetOr("reason", "")})
+		rows = append(rows, Item{CaseID: c.ID, Human: c.Label, Grader: v, Reason: g.Reason})
 	}
 	s, err := ScoreLabels(human, verdicts)
 	if err != nil {

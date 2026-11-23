@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,12 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/smartywak/evalmint/internal/pyc"
 )
 
 // End to end through the CLI on the synthetic examples: import, run v1 and v2, gate.
-// Ports tests/test_cli_e2e.py.
 
 var (
 	root  = func() string { _, f, _, _ := runtime.Caller(0); return filepath.Join(filepath.Dir(f), "..", "..") }()
@@ -107,8 +105,12 @@ func read(t *testing.T, p string) string {
 	return string(b)
 }
 
-func summary(t *testing.T, dir string) *pyc.Object {
-	return pyc.MustObject(read(t, filepath.Join(dir, "summary.json")))
+func summary(t *testing.T, dir string) map[string]any {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(dir, "summary.json"))), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 func TestExamplesAreReproducible(t *testing.T) {
@@ -137,7 +139,7 @@ func TestExamplesAreReproducible(t *testing.T) {
 
 func TestImportRedactsSyntheticPII(t *testing.T) {
 	text := read(t, filepath.Join(runs(t), "traces.jsonl"))
-	if n := len(pyc.SplitLines(text)); n != 60 {
+	if n := strings.Count(text, "\n"); n != 60 {
 		t.Errorf("%d lines", n)
 	}
 	if strings.Contains(text, "sam.rivera@example.com") || !strings.Contains(text, "[EMAIL]") || !strings.Contains(text, "[PHONE]") {
@@ -147,11 +149,8 @@ func TestImportRedactsSyntheticPII(t *testing.T) {
 
 func TestV1PassesEverything(t *testing.T) {
 	s := summary(t, filepath.Join(runs(t), "main"))
-	pr, _ := s.Get("pass_rate")
-	n, _ := s.Get("n")
-	target, _ := s.Get("target")
-	if !pyc.Equal(pr, 1.0) || !pyc.Equal(n, 27) || !strings.HasPrefix(target.(string), "command:") {
-		t.Errorf("pass_rate %v n %v target %v", pr, n, target)
+	if s["pass_rate"] != 1.0 || s["n"] != 27.0 || !strings.HasPrefix(s["target"].(string), "command:") {
+		t.Errorf("summary %v", s)
 	}
 }
 
@@ -159,7 +158,7 @@ func TestReplayOfProductionTracesPasses(t *testing.T) {
 	d := runs(t)
 	out := filepath.Join(t.TempDir(), "prod")
 	mustCLI(t, 0, "run", "--cases", filepath.Join(ex, "cases.jsonl"), "--traces", filepath.Join(d, "traces.jsonl"), "--out", out)
-	if pr, _ := summary(t, out).Get("pass_rate"); !pyc.Equal(pr, 1.0) {
+	if pr := summary(t, out)["pass_rate"]; pr != 1.0 {
 		t.Errorf("pass_rate %v", pr)
 	}
 }
@@ -187,7 +186,7 @@ func TestGateBlocksV2AndNamesCases(t *testing.T) {
 	if read(t, stepSummary) != md+"\n" {
 		t.Error("step summary is not gate.md plus a newline")
 	}
-	// Go-only: the exact failing cases, as the Python implementation reports them.
+	// The exact failing cases.
 	var failing []string
 	inCases := false
 	for _, l := range strings.Split(md, "\n") {
@@ -230,23 +229,25 @@ func TestUsageErrorsExit2(t *testing.T) {
 	mustCLI(t, 2, "run", "--cases", filepath.Join(dir, "missing.jsonl"), "--command", agent(t), "--out", filepath.Join(dir, "x"))
 }
 
-// Go-only: argument parsing follows argparse closely enough for scripts.
 func TestArgumentParsing(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
 		code int
 		msg  string
 	}{
-		{nil, 2, "the following arguments are required: command"},
+		{nil, 2, "usage: evalmint <command>"},
 		{[]string{"--version"}, 0, "evalmint 0.1.0"},
-		{[]string{"nope"}, 2, "invalid choice: 'nope'"},
-		{[]string{"run", "--cases", "c"}, 2, "the following arguments are required: --out"},
-		{[]string{"run", "--cases", "c", "--out", "o"}, 2, "one of the arguments --command --traces is required"},
-		{[]string{"run", "--cases", "c", "--out", "o", "--command", "x", "--traces", "y"}, 2, "not allowed with argument --command"},
-		{[]string{"run", "--cases", "c", "--out", "o", "--command", "x", "--timeout", "soon"}, 2, "invalid float value: 'soon'"},
-		{[]string{"import"}, 2, "the following arguments are required: path"},
-		{[]string{"import", "a", "b"}, 2, "unrecognized arguments: b"},
-		{[]string{"gate", "--baseline=a", "--cand", "b", "--config", "/nonexistent.toml"}, 2, "config file /nonexistent.toml not found"},
+		{[]string{"-h"}, 0, "commands:"},
+		{[]string{"run", "-h"}, 0, "--command"},
+		{[]string{"nope"}, 2, `unknown command "nope"`},
+		{[]string{"run", "--cases", "c"}, 2, "--cases and --out are required"},
+		{[]string{"run", "--cases", "c", "--out", "o"}, 2, "exactly one of --command and --traces"},
+		{[]string{"run", "--cases", "c", "--out", "o", "--command", "x", "--traces", "y"}, 2, "exactly one of --command and --traces"},
+		{[]string{"run", "--cases", "c", "--out", "o", "--command", "x", "--timeout", "soon"}, 2, "invalid value \"soon\""},
+		{[]string{"run", "--bogus"}, 2, "flag provided but not defined: -bogus"},
+		{[]string{"import"}, 2, "exactly one PATH"},
+		{[]string{"import", "a", "b"}, 2, "exactly one PATH, got 2"},
+		{[]string{"gate", "--baseline=a", "--candidate", "b", "--config", "/nonexistent.toml"}, 2, "config file /nonexistent.toml not found"},
 	} {
 		code, out, errs := cli(tc.args...)
 		if code != tc.code || !strings.Contains(out+errs, tc.msg) {
@@ -255,10 +256,22 @@ func TestArgumentParsing(t *testing.T) {
 	}
 }
 
+func TestCommandRunsInShell(t *testing.T) {
+	dir := t.TempDir()
+	cases := filepath.Join(dir, "cases.jsonl")
+	os.WriteFile(cases, []byte(`{"id": "a", "input": "x", "checks": [{"type": "contains", "value": "hello v9"}]}`+"\n"), 0o644)
+	t.Setenv("AGENT_VERSION", "v9")
+	cmd := `cat >/dev/null; echo '{"output": "hello '"$AGENT_VERSION"'"}' | cat`
+	out := mustCLI(t, 0, "run", "--cases", cases, "--command", cmd, "--out", filepath.Join(dir, "r"))
+	if !strings.Contains(out, "1/1 passed") {
+		t.Errorf("stdout: %s", out)
+	}
+}
+
 func TestSummaryHasEvalmintVersion(t *testing.T) {
 	s := summary(t, filepath.Join(runs(t), "main"))
-	if v, _ := s.Get("evalmint_version"); v != Version || s.Has("regress_version") {
-		t.Errorf("summary keys: %v", s.Keys())
+	if _, old := s["regress_version"]; s["evalmint_version"] != Version || old {
+		t.Errorf("summary: %v", s)
 	}
 }
 

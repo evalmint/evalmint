@@ -1,14 +1,14 @@
 // Package importers turns trace exports into normalized Trace records behind one
 // interface. Each importer reports bad entries with their location instead of failing
-// the whole file. Week 2 adds otel, langfuse and langsmith.
+// the whole file. Later: otel, langfuse and langsmith.
 package importers
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
@@ -24,19 +24,12 @@ type Importer interface {
 	Load(path string) (*Result, error)
 }
 
-// Registry returns every importer by name.
-func Registry() map[string]Importer {
-	out := map[string]Importer{}
-	for _, i := range []Importer{JSONL{}} {
-		out[i.Name()] = i
-	}
-	return out
-}
+var registry = map[string]Importer{"jsonl": JSONL{}}
 
 // Names returns the sorted importer names.
 func Names() []string {
 	var names []string
-	for n := range Registry() {
+	for n := range registry {
 		names = append(names, n)
 	}
 	sort.Strings(names)
@@ -45,139 +38,98 @@ func Names() []string {
 
 // Get returns the importer for name.
 func Get(name string) (Importer, error) {
-	reg := Registry()
-	i, ok := reg[name]
+	i, ok := registry[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown trace format '%s'; available: %s", name, strings.Join(Names(), ", "))
 	}
 	return i, nil
 }
 
-type alias struct {
-	canon string
-	keys  []string
+// traceAliases and toolAliases map an alias to its canonical field. A canonical field
+// that is present always wins over its aliases.
+var traceAliases = map[string]string{
+	"prompt": "input", "question": "input", "user_input": "input", "query": "input",
+	"response": "output", "answer": "output", "completion": "output", "final_output": "output",
+	"tools": "tool_calls", "tool_use": "tool_calls", "steps": "tool_calls",
+	"trace_id": "id", "run_id": "id",
+	"duration_ms": "latency_ms",
+	"ts":          "timestamp", "created_at": "timestamp", "start_time": "timestamp",
 }
 
-// aliases and toolAliases keep the Python dict order, which decides the output key order.
-var aliases = []alias{
-	{"input", []string{"input", "prompt", "question", "user_input", "query"}},
-	{"output", []string{"output", "response", "answer", "completion", "final_output"}},
-	{"tool_calls", []string{"tool_calls", "tools", "tool_use", "steps"}},
-	{"id", []string{"id", "trace_id", "run_id"}},
-	{"latency_ms", []string{"latency_ms", "duration_ms"}},
-	{"timestamp", []string{"timestamp", "ts", "created_at", "start_time"}},
+var toolAliases = map[string]string{
+	"tool": "name", "tool_name": "name",
+	"args": "arguments", "input": "arguments", "parameters": "arguments",
+	"output": "result", "observation": "result", "content": "result",
+	"is_error": "error",
 }
 
-var toolAliases = []alias{
-	{"name", []string{"name", "tool", "tool_name"}},
-	{"arguments", []string{"arguments", "args", "input", "parameters"}},
-	{"result", []string{"result", "output", "observation", "content"}},
-}
-
-func pick(d *pyc.Object, keys []string) any {
+// rename returns raw with aliases renamed to their canonical field. Aliases are applied
+// in sorted order, so the first alias alphabetically wins when several are present.
+func rename(raw map[string]any, aliases map[string]string) map[string]any {
+	out := map[string]any{}
+	keys := make([]string, 0, len(raw))
+	for k, v := range raw {
+		if _, isAlias := aliases[k]; !isAlias && v != nil {
+			out[k] = v
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	for _, k := range keys {
-		if v, ok := d.Get(k); ok && v != nil {
-			return v
+		canon, isAlias := aliases[k]
+		if _, taken := out[canon]; isAlias && !taken && raw[k] != nil {
+			out[canon] = raw[k]
 		}
 	}
-	return nil
+	return out
 }
 
-func lastUser(messages []any) (string, bool) {
-	for i := len(messages) - 1; i >= 0; i-- {
-		m, ok := messages[i].(*pyc.Object)
-		if !ok {
-			continue
-		}
-		if role, _ := m.GetOr("role", nil).(string); role != "user" {
-			continue
-		}
-		if s, ok := m.GetOr("content", nil).(string); ok {
+func lastUser(messages any) (string, bool) {
+	list, _ := messages.([]any)
+	for i := len(list) - 1; i >= 0; i-- {
+		m, _ := list[i].(map[string]any)
+		if s, ok := m["content"].(string); ok && m["role"] == "user" {
 			return s, true
 		}
 	}
 	return "", false
 }
 
-// Normalize maps alias fields onto the canonical Trace fields.
-func Normalize(raw *pyc.Object) *pyc.Object {
-	all := map[string]bool{}
-	for _, a := range aliases {
-		for _, k := range a.keys {
-			all[k] = true
+func normalizeTool(c any) any {
+	raw, ok := c.(map[string]any)
+	if !ok {
+		return c
+	}
+	t := rename(raw, toolAliases)
+	if s, ok := t["arguments"].(string); ok {
+		var args map[string]any
+		if json.Unmarshal([]byte(s), &args) != nil {
+			args = map[string]any{"_raw": s}
 		}
+		t["arguments"] = args
 	}
-	out := pyc.NewObject()
-	for _, k := range raw.Keys() {
-		if !all[k] {
-			v, _ := raw.Get(k)
-			out.Set(k, v)
-		}
-	}
-	for _, a := range aliases {
-		if v := pick(raw, a.keys); v != nil {
-			out.Set(a.canon, v)
-		}
-	}
-	if !out.Has("input") {
-		if msgs, ok := raw.GetOr("messages", nil).([]any); ok {
-			if u, ok := lastUser(msgs); ok {
-				out.Set("input", u)
-			}
-		}
-	}
-	if !out.Has("latency_ms") {
-		if s := raw.GetOr("latency_s", nil); pyc.IsNumber(s) || isBool(s) {
-			out.Set("latency_ms", scale1000(s))
-		}
-	}
-	var calls []any
-	callsV := out.GetOr("tool_calls", nil)
-	if pyc.Truthy(callsV) {
-		list, _ := pyc.List(callsV)
-		for _, c := range list {
-			co, ok := c.(*pyc.Object)
-			if !ok {
-				calls = append(calls, c)
-				continue
-			}
-			nc := pyc.NewObject()
-			for _, a := range toolAliases {
-				nc.Set(a.canon, pick(co, a.keys))
-			}
-			if s, ok := nc.GetOr("arguments", nil).(string); ok {
-				if v, err := pyc.Loads(s); err == nil {
-					nc.Set("arguments", v)
-				} else {
-					nc.Set("arguments", pyc.NewObject("_raw", s))
-				}
-			}
-			nc.Set("error", pyc.Truthy(co.GetOr("error", nil)) || pyc.Truthy(co.GetOr("is_error", nil)))
-			calls = append(calls, nc)
-		}
-	}
-	if len(calls) > 0 {
-		out.Set("tool_calls", calls)
-	}
-	return out
+	t["error"] = t["error"] != nil && t["error"] != false
+	return t
 }
 
-func isBool(v any) bool { _, ok := v.(bool); return ok }
-
-// scale1000 is Python's `x * 1000` for an int, float or bool.
-func scale1000(v any) any {
-	if b, ok := v.(bool); ok {
-		if b {
-			return int64(1000)
+// Normalize maps alias fields onto the canonical Trace fields.
+func Normalize(raw map[string]any) map[string]any {
+	t := rename(raw, traceAliases)
+	if id, ok := t["id"].(float64); ok {
+		t["id"] = fmt.Sprint(id)
+	}
+	if u, ok := lastUser(t["messages"]); ok && t["input"] == nil {
+		t["input"] = u
+	}
+	if s, ok := t["latency_s"].(float64); ok && t["latency_ms"] == nil {
+		t["latency_ms"] = s * 1000
+	}
+	if calls, ok := t["tool_calls"].([]any); ok {
+		for i, c := range calls {
+			calls[i] = normalizeTool(c)
 		}
-		return int64(0)
 	}
-	if s, ok := pyc.IntString(v); ok {
-		var n int64
-		fmt.Sscan(s, &n)
-		return n * 1000
-	}
-	return pyc.F(v) * 1000
+	return t
 }
 
 // JSONL imports one agent run per line, accepting the canonical fields plus common aliases.
@@ -186,42 +138,40 @@ type JSONL struct{}
 // Name is the format name.
 func (JSONL) Name() string { return "jsonl" }
 
+func parseLine(line []byte, where string) (*schema.Trace, error) {
+	var raw any
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON (%v)", where, err)
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s: each line must be a JSON object", where)
+	}
+	b, err := json.Marshal(Normalize(obj))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", where, err)
+	}
+	return schema.Parse[schema.Trace](b, where)
+}
+
 // Load reads path. Only an unreadable file is an error; bad lines go to Result.Errors.
 func (j JSONL) Load(path string) (*Result, error) {
-	text, err := pyc.ReadText(path)
-	if err != nil {
-		return nil, err
-	}
 	res := &Result{}
 	seen := map[string]bool{}
-	shown := pyc.Path(path)
-	for i, line := range pyc.Lines(text) {
-		if pyc.Strip(line) == "" {
-			continue
-		}
-		where := fmt.Sprintf("%s:%d", shown, i+1)
-		raw, err := pyc.Loads(line)
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s: invalid JSON (%s)", where, err.(*pyc.JSONError).Msg))
-			continue
-		}
-		obj, ok := raw.(*pyc.Object)
-		if !ok {
-			res.Errors = append(res.Errors, where+": each line must be a JSON object")
-			continue
-		}
-		t, err := schema.TraceFrom(Normalize(obj), where)
-		if err != nil {
+	err := schema.ReadLines(path, func(n int, line []byte) error {
+		where := fmt.Sprintf("%s:%d", path, n)
+		t, err := parseLine(line, where)
+		switch {
+		case err != nil:
 			res.Errors = append(res.Errors, err.Error())
-			continue
-		}
-		if seen[t.ID] {
+		case seen[t.ID]:
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: duplicate trace id '%s'", where, t.ID))
-			continue
+		default:
+			seen[t.ID] = true
+			t.Source = j.Name()
+			res.Traces = append(res.Traces, t)
 		}
-		seen[t.ID] = true
-		t.Source = j.Name()
-		res.Traces = append(res.Traces, t)
-	}
-	return res, nil
+		return nil
+	})
+	return res, err
 }

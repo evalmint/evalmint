@@ -1,35 +1,48 @@
 package run
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 	"github.com/smartywak/evalmint/internal/targets"
 )
+
+func f(v float64) *float64 { return &v }
+
+// decode unmarshals base, then extra on top of it, and validates the result.
+func decode[T any, P interface {
+	*T
+	Validate(string) error
+}](t *testing.T, base, extra string) *T {
+	t.Helper()
+	v := new(T)
+	for _, js := range []string{base, extra} {
+		if js == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(js), v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := P(v).Validate("x"); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
 
 // These tests port tests/test_targets_run.py, which covers targets and run together.
 
 func mkCase(t *testing.T, extra string) *schema.Case {
 	t.Helper()
-	d := pyc.MustObject(`{"id": "c1", "input": "where is BK-1?", "checks": [{"type": "contains", "value": "BK-1"}]}`)
-	if extra != "" {
-		e := pyc.MustObject(extra)
-		for _, k := range e.Keys() {
-			v, _ := e.Get(k)
-			d.Set(k, v)
-		}
-	}
-	c, err := schema.CaseFrom(d, "case")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c
+	return decode[schema.Case](t, `{"id": "c1", "input": "where is BK-1?", "checks": [{"type": "contains", "value": "BK-1"}]}`, extra)
 }
 
 type fixed struct{ r targets.Result }
@@ -38,7 +51,7 @@ func (f fixed) Name() string                    { return "fixed" }
 func (f fixed) Run(*schema.Case) targets.Result { return f.r }
 
 func newFixed(output, err string) fixed {
-	return fixed{targets.Result{Obs: checks.Observation{Output: output, ToolCalls: []any{}, LatencyMs: 100.0, CostUSD: 0.001}, Error: err}}
+	return fixed{targets.Result{Obs: checks.Observation{Output: output, ToolCalls: []schema.ToolCall{}, LatencyMs: f(100), CostUSD: f(0.001)}, Error: err}}
 }
 
 func python(t *testing.T) string {
@@ -61,11 +74,7 @@ func script(t *testing.T, name, body string) string {
 
 func trace(t *testing.T, js string) *schema.Trace {
 	t.Helper()
-	tr, err := schema.TraceFrom(pyc.MustObject(js), "trace")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tr
+	return decode[schema.Trace](t, js, "")
 }
 
 func TestReplayByTraceIDThenInput(t *testing.T) {
@@ -88,12 +97,12 @@ func TestCommandTargetRoundTrip(t *testing.T) {
 	py := python(t)
 	s := script(t, "agent.py", "import json,sys\nd=json.load(sys.stdin)\n"+
 		"print(json.dumps({'output': 'echo ' + d['input'], 'tool_calls': [{'name': 't', 'arguments': {}}], 'cost_usd': 0.01}))\n")
-	ct, err := targets.NewCommand(py+" "+s, 60, nil)
+	ct, err := targets.NewCommand(py+" "+s, time.Minute, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := ct.Run(mkCase(t, ""))
-	if r.Error != "" || r.Obs.Output != "echo where is BK-1?" || pyc.F(r.Obs.CostUSD) != 0.01 {
+	if r.Error != "" || r.Obs.Output != "echo where is BK-1?" || *r.Obs.CostUSD != 0.01 {
 		t.Fatalf("r = %+v", r)
 	}
 	if r.Obs.LatencyMs == nil { // wall time filled in when the agent reports none
@@ -103,7 +112,7 @@ func TestCommandTargetRoundTrip(t *testing.T) {
 
 func TestCommandTargetErrors(t *testing.T) {
 	py := python(t)
-	run := func(cmd string, timeout float64) string {
+	run := func(cmd string, timeout time.Duration) string {
 		ct, err := targets.NewCommand(cmd, timeout, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -112,17 +121,18 @@ func TestCommandTargetErrors(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		body, want string
-		timeout    float64
+		timeout    time.Duration
 	}{
-		{"print('not json')\n", "invalid JSON", 60},
-		{"import sys\nsys.stderr.write('boom')\nsys.exit(3)\n", "exit code 3: boom", 60},
-		{"import time\ntime.sleep(5)\n", "timed out", 0.2},
+		{"print('not json')\n", "invalid JSON", time.Minute},
+		{"import sys\nsys.stderr.write('boom')\nsys.exit(3)\n", "exit status 3): boom", time.Minute},
+		{"import time\ntime.sleep(5)\n", "timed out", 200 * time.Millisecond},
+		{"import json\nprint(json.dumps({'tool_calls': []}))\n", "'output' must be a string", time.Minute},
 	} {
 		if got := run(py+" "+script(t, "a.py", tc.body), tc.timeout); !strings.Contains(got, tc.want) {
 			t.Errorf("%q: error = %q, want %q", tc.body, got, tc.want)
 		}
 	}
-	if got := run("/no/such/binary", 60); !strings.Contains(got, "could not start") {
+	if got := run("/no/such/binary", time.Minute); !strings.Contains(got, "exit status 127") {
 		t.Errorf("missing binary: %q", got)
 	}
 }
@@ -144,7 +154,7 @@ func TestRunCasePaths(t *testing.T) {
 		if r.Passed != tc.pass || r.FailedBy != tc.failedBy {
 			t.Errorf("%+v: passed %v failed_by %q", tc, r.Passed, r.FailedBy)
 		}
-		if tc.err != "" && (r.Error == nil || *r.Error != tc.err) {
+		if r.Error != tc.err {
 			t.Errorf("error = %v", r.Error)
 		}
 	}
@@ -152,9 +162,9 @@ func TestRunCasePaths(t *testing.T) {
 
 func TestGraderOnlyRunsAfterChecksPass(t *testing.T) {
 	var calls []string
-	g := func(c *schema.Case, _ checks.Observation) (*pyc.Object, error) {
+	g := func(c *schema.Case, _ checks.Observation) (*schema.Verdict, error) {
 		calls = append(calls, c.ID)
-		return pyc.NewObject("verdict", "fail", "reason", "rude", "cost_usd", 0.0), nil
+		return &schema.Verdict{Verdict: "fail", Reason: "rude"}, nil
 	}
 	c := mkCase(t, `{"rubric": "polite"}`)
 	r, _ := Case(c, newFixed("nothing", ""), g)
@@ -162,21 +172,18 @@ func TestGraderOnlyRunsAfterChecksPass(t *testing.T) {
 		t.Fatalf("r = %+v calls = %v", r, calls)
 	}
 	r, _ = Case(c, newFixed("BK-1 ok", ""), g)
-	if r.FailedBy != "grader" || pyc.Str(r.Grader.GetOr("reason", nil)) != "rude" || strings.Join(calls, ",") != "c1" {
+	if r.FailedBy != "grader" || r.Grader.Reason != "rude" || strings.Join(calls, ",") != "c1" {
 		t.Fatalf("r = %+v calls = %v", r, calls)
 	}
 }
 
 func TestRubricOnlyCaseWithoutGraderIsSkipped(t *testing.T) {
-	c, err := schema.CaseFrom(pyc.MustObject(`{"id": "c", "input": "x", "rubric": "polite"}`), "case")
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := decode[schema.Case](t, `{"id": "c", "input": "x", "rubric": "polite"}`, "")
 	r, _ := Case(c, newFixed("hi", ""), nil)
 	if !r.Skipped || r.Passed {
 		t.Fatalf("r = %+v", r)
 	}
-	if s := Summarize([]*schema.RunRecord{r}, nil); s.N != 0 {
+	if s := Summarize([]*schema.RunRecord{r}); s.N != 0 {
 		t.Errorf("n = %d", s.N)
 	}
 }
@@ -191,39 +198,39 @@ func TestOnlyApprovedFilter(t *testing.T) {
 
 func TestSummaryAndWriteLoad(t *testing.T) {
 	recs := []*schema.RunRecord{
-		{CaseID: "a", Category: "x", Passed: true, LatencyMs: int64(100), CostUSD: 0.01},
-		{CaseID: "b", Category: "x", Passed: false, LatencyMs: int64(300), CostUSD: 0.03, FailedBy: "checks"},
-		{CaseID: "c", Category: "y", Passed: true, LatencyMs: int64(200)},
+		{CaseID: "a", Category: "x", Passed: true, LatencyMs: f(100), CostUSD: f(0.01)},
+		{CaseID: "b", Category: "x", Passed: false, LatencyMs: f(300), CostUSD: f(0.03), FailedBy: "checks"},
+		{CaseID: "c", Category: "y", Passed: true, LatencyMs: f(200)},
 	}
 	dir := filepath.Join(t.TempDir(), "run")
-	s, err := Write(dir, recs, pyc.NewObject("target", "test"))
+	s, err := Write(dir, recs, Meta{Target: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.PassRate != pyc.RoundF(2.0/3, 4) {
+	if s.PassRate != 0.6667 {
 		t.Errorf("pass_rate = %v", s.PassRate)
 	}
 	if c := s.Categories["x"]; c != (CatStat{N: 2, Passed: 1, PassRate: 0.5}) {
 		t.Errorf("x = %+v", c)
 	}
-	if pyc.F(s.P95) != 300 || s.CostMean != 0.02 {
-		t.Errorf("p95 = %v mean = %v", s.P95, s.CostMean)
+	if s.Latency.P95 != 300 || s.Cost.MeanPerCase != 0.02 {
+		t.Errorf("latency = %+v cost = %+v", s.Latency, s.Cost)
 	}
 	if len(s.FailedBy) != 1 || s.FailedBy["checks"] != 1 {
 		t.Errorf("failed_by = %v", s.FailedBy)
 	}
 	text, _ := os.ReadFile(filepath.Join(dir, "summary.json"))
-	if v, _ := pyc.MustObject(string(text)).Get("target"); v != "test" {
-		t.Errorf("target = %v", v)
+	var back0 map[string]any
+	json.Unmarshal(text, &back0)
+	if back0["target"] != "test" || back0["evalmint_version"] != nil {
+		t.Errorf("summary = %v", back0)
 	}
 	back, err := Load(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range recs {
-		if a, b := pyc.DumpsUnicode(recs[i].ToObject()), pyc.DumpsUnicode(back[i].ToObject()); a != b {
-			t.Errorf("record %d differs:\n%s\n%s", i, a, b)
-		}
+	if !reflect.DeepEqual(recs, back) {
+		t.Errorf("records differ:\n%+v\n%+v", recs, back)
 	}
 }
 
@@ -245,7 +252,7 @@ func TestGitSHAChecksExitStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if sha := GitSHA(); sha != nil {
+	if sha := GitSHA(); sha != "" {
 		t.Errorf("GitSHA() = %v, want nil when git fails", sha)
 	}
 }

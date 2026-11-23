@@ -4,22 +4,22 @@
 // A check spec is an object like {"type": "tool_called", "name": "lookup_booking"}. Each
 // check returns a Result. A case passes the deterministic stage only if every check
 // passes. Unknown check types are an error, never a silent pass.
-//
-// Labels and details are built exactly as the Python f-strings build them (Python repr
-// for lists and strings), because they end up in gate.md.
 package checks
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
-	"github.com/smartywak/evalmint/internal/pyc"
+	"github.com/smartywak/evalmint/internal/schema"
 )
 
 // DefaultRefusal are the refusal patterns used when a check gives none.
@@ -29,33 +29,23 @@ var DefaultRefusal = []string{
 }
 
 // Observation is what the agent did for one case: the thing checks look at.
-// LatencyMs and CostUSD are nil or a number.
 type Observation struct {
 	Output    string
-	ToolCalls []any
-	LatencyMs any
-	CostUSD   any
+	ToolCalls []schema.ToolCall
+	LatencyMs *float64
+	CostUSD   *float64
 }
 
 // Result is the outcome of one check.
-type Result struct {
-	Check  string
-	Passed bool
-	Detail string
-}
-
-// ToObject is CheckResult.to_dict().
-func (r Result) ToObject() *pyc.Object {
-	return pyc.NewObject("check", r.Check, "passed", r.Passed, "detail", r.Detail)
-}
+type Result = schema.CheckResult
 
 // Func runs one check.
-type Func func(spec *pyc.Object, obs Observation) (Result, error)
+type Func func(spec schema.Check, obs Observation) (Result, error)
 
-// RegexError is an invalid pattern (Python's re.error).
+// RegexError is an invalid pattern.
 type RegexError struct{ Err error }
 
-func (e *RegexError) Error() string { return e.Err.Error() }
+func (e *RegexError) Error() string { return "invalid regex (" + e.Err.Error() + ")" }
 
 // Registry maps check type to its function.
 var Registry = map[string]Func{
@@ -88,133 +78,108 @@ func Names() []string {
 	return out
 }
 
-func need(spec *pyc.Object, key string) (any, error) {
-	v, ok := spec.Get(key)
+// Parameter accessors. A missing parameter is "needs parameter 'x'"; the caller adds
+// the check name.
+
+func need(spec schema.Check, key string) (any, error) {
+	v, ok := spec[key]
 	if !ok {
 		return nil, fmt.Errorf("needs parameter '%s'", key)
 	}
 	return v, nil
 }
 
-func label(spec *pyc.Object, text string) string {
-	if l := spec.GetOr("label", nil); pyc.Truthy(l) {
-		return pyc.Str(l)
+// text returns a parameter as text; a number is written in its shortest form.
+func text(spec schema.Check, key string) (string, error) {
+	v, err := need(spec, key)
+	if s, ok := v.(string); ok || err != nil {
+		return s, err
 	}
-	return text
+	return fmt.Sprint(v), nil
 }
 
-func field(c any, key string) any {
-	if o, ok := c.(*pyc.Object); ok {
-		return o.GetOr(key, nil)
+func number(spec schema.Check, key string, def *float64) (float64, error) {
+	v, ok := spec[key]
+	if !ok && def != nil {
+		return *def, nil
 	}
-	return nil
+	if !ok {
+		return 0, fmt.Errorf("needs parameter '%s'", key)
+	}
+	f, isNum := v.(float64)
+	if !isNum {
+		return 0, fmt.Errorf("parameter '%s' must be a number", key)
+	}
+	return f, nil
 }
 
-func toolNames(obs Observation) []any {
-	out := []any{}
+func strList(spec schema.Check, key string, required bool) ([]string, error) {
+	v, ok := spec[key]
+	if !ok && !required {
+		return nil, nil
+	}
+	if !ok {
+		return nil, fmt.Errorf("needs parameter '%s'", key)
+	}
+	list, _ := v.([]any)
+	out := make([]string, len(list))
+	for i, e := range list {
+		s, isStr := e.(string)
+		if !isStr {
+			return nil, fmt.Errorf("parameter '%s' must be a list of strings", key)
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
+func label(spec schema.Check, def string) string {
+	if l, ok := spec["label"].(string); ok && l != "" {
+		return l
+	}
+	return def
+}
+
+func fmtNum(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
+
+func truncate(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
+}
+
+func toolNames(obs Observation) []string {
+	out := []string{}
 	for _, c := range obs.ToolCalls {
-		out = append(out, field(c, "name"))
+		out = append(out, c.Name)
 	}
 	return out
 }
 
-func argsMatch(want, got *pyc.Object) bool {
-	for _, k := range want.Keys() {
-		gv, ok := got.Get(k)
-		if !ok {
-			return false
-		}
-		wv, _ := want.Get(k)
-		ws, wIsStr := wv.(string)
-		gs, gIsStr := gv.(string)
-		if wIsStr && gIsStr {
-			if pyc.Lower(pyc.Strip(ws)) != pyc.Lower(pyc.Strip(gs)) {
-				return false
-			}
-		} else if isBool(wv) != isBool(gv) || !pyc.Equal(wv, gv) {
+// valuesMatch compares argument values: strings ignore case and surrounding space, and
+// everything else must be equal with the same JSON type (true never equals 1).
+func valuesMatch(want, got any) bool {
+	ws, wIsStr := want.(string)
+	gs, gIsStr := got.(string)
+	if wIsStr && gIsStr {
+		return strings.EqualFold(strings.TrimSpace(ws), strings.TrimSpace(gs))
+	}
+	return reflect.DeepEqual(want, got)
+}
+
+func argsMatch(want, got map[string]any) bool {
+	for k, wv := range want {
+		gv, ok := got[k]
+		if !ok || !valuesMatch(wv, gv) {
 			return false
 		}
 	}
 	return true
 }
 
-func isBool(v any) bool { _, ok := v.(bool); return ok }
-
-// digitValue maps any Unicode decimal digit to its value, as Python's float() does.
-func digitValue(r rune) rune {
-	start := r
-	for start > 0 && unicode.IsDigit(start-1) {
-		start--
-	}
-	return (r - start) % 10
-}
-
-// PyFloat is Python's float(v).
-func PyFloat(v any) (float64, error) {
-	switch x := v.(type) {
-	case string:
-		s := pyc.Strip(x)
-		var b strings.Builder
-		for _, r := range s {
-			if unicode.IsDigit(r) && r > '9' {
-				r = '0' + digitValue(r)
-			}
-			b.WriteRune(r)
-		}
-		t := b.String()
-		lower := strings.ToLower(t)
-		if strings.Contains(lower, "x") || strings.Contains(lower, "p") && !strings.Contains(lower, "inf") {
-			return 0, fmt.Errorf("could not convert string to float: %s", pyc.StrRepr(x))
-		}
-		f, err := strconv.ParseFloat(t, 64)
-		if err != nil && !errors.Is(err, strconv.ErrRange) {
-			return 0, fmt.Errorf("could not convert string to float: %s", pyc.StrRepr(x))
-		}
-		return f, nil
-	default:
-		if f, ok := pyc.Number(v); ok {
-			return f, nil
-		}
-	}
-	return 0, fmt.Errorf("float() argument must be a string or a real number, not '%s'", pyc.TypeName(v))
-}
-
-// PyInt is Python's int(v).
-func PyInt(v any) (int64, error) {
-	switch x := v.(type) {
-	case bool:
-		if x {
-			return 1, nil
-		}
-		return 0, nil
-	case float64:
-		if math.IsNaN(x) {
-			return 0, errors.New("cannot convert float NaN to integer")
-		}
-		if math.IsInf(x, 0) {
-			return 0, errors.New("cannot convert float infinity to integer")
-		}
-		return int64(x), nil
-	case string:
-		s := strings.ReplaceAll(pyc.Strip(x), "_", "")
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil || strings.HasPrefix(pyc.Strip(x), "_") {
-			return 0, fmt.Errorf("invalid literal for int() with base 10: %s", pyc.StrRepr(x))
-		}
-		return n, nil
-	}
-	if s, ok := pyc.IntString(v); ok {
-		return strconv.ParseInt(s, 10, 64)
-	}
-	return 0, fmt.Errorf("int() argument must be a string, a bytes-like object or a real number, not '%s'", pyc.TypeName(v))
-}
-
-func compile(p any) (*regexp.Regexp, error) {
-	s, ok := p.(string)
-	if !ok {
-		return nil, errors.New("first argument must be string or compiled pattern")
-	}
-	re, err := regexp.Compile("(?i)" + s)
+func compile(p string) (*regexp.Regexp, error) {
+	re, err := regexp.Compile("(?i)" + p)
 	if err != nil {
 		return nil, &RegexError{err}
 	}
@@ -222,17 +187,16 @@ func compile(p any) (*regexp.Regexp, error) {
 }
 
 func containsCheck(negate bool) Func {
-	return func(spec *pyc.Object, obs Observation) (Result, error) {
-		raw, err := need(spec, "value")
+	return func(spec schema.Check, obs Observation) (Result, error) {
+		v, err := text(spec, "value")
 		if err != nil {
 			return Result{}, err
 		}
-		v := pyc.Str(raw)
 		var found bool
-		if pyc.Truthy(spec.GetOr("case_sensitive", false)) {
+		if cs, _ := spec["case_sensitive"].(bool); cs {
 			found = strings.Contains(obs.Output, v)
 		} else {
-			found = strings.Contains(pyc.Lower(obs.Output), pyc.Lower(v))
+			found = strings.Contains(strings.ToLower(obs.Output), strings.ToLower(v))
 		}
 		if negate {
 			return Result{Check: label(spec, fmt.Sprintf("not contains '%s'", v)), Passed: !found}, nil
@@ -241,24 +205,25 @@ func containsCheck(negate bool) Func {
 	}
 }
 
-func regexCheck(spec *pyc.Object, obs Observation) (Result, error) {
-	p, err := need(spec, "pattern")
+func pattern(spec schema.Check) (string, *regexp.Regexp, error) {
+	p, err := text(spec, "pattern")
 	if err != nil {
-		return Result{}, err
+		return "", nil, err
 	}
 	re, err := compile(p)
-	if err != nil {
-		return Result{}, err
-	}
-	return Result{Check: label(spec, fmt.Sprintf("regex /%s/", pyc.Str(p))), Passed: re.MatchString(obs.Output)}, nil
+	return p, re, err
 }
 
-func notRegexCheck(spec *pyc.Object, obs Observation) (Result, error) {
-	p, err := need(spec, "pattern")
+func regexCheck(spec schema.Check, obs Observation) (Result, error) {
+	p, re, err := pattern(spec)
 	if err != nil {
 		return Result{}, err
 	}
-	re, err := compile(p)
+	return Result{Check: label(spec, "regex /"+p+"/"), Passed: re.MatchString(obs.Output)}, nil
+}
+
+func notRegexCheck(spec schema.Check, obs Observation) (Result, error) {
+	p, re, err := pattern(spec)
 	if err != nil {
 		return Result{}, err
 	}
@@ -267,82 +232,68 @@ func notRegexCheck(spec *pyc.Object, obs Observation) (Result, error) {
 	if loc != nil {
 		detail = fmt.Sprintf("matched '%s'", obs.Output[loc[0]:loc[1]])
 	}
-	return Result{Check: label(spec, fmt.Sprintf("not regex /%s/", pyc.Str(p))), Passed: loc == nil, Detail: detail}, nil
+	return Result{Check: label(spec, "not regex /"+p+"/"), Passed: loc == nil, Detail: detail}, nil
 }
 
-func equalsCheck(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "value")
+func equalsCheck(spec schema.Check, obs Observation) (Result, error) {
+	v, err := text(spec, "value")
 	if err != nil {
 		return Result{}, err
 	}
-	ok := pyc.Strip(obs.Output) == pyc.Strip(pyc.Str(raw))
+	ok := strings.TrimSpace(obs.Output) == strings.TrimSpace(v)
 	detail := ""
 	if !ok {
-		detail = "got " + pyc.StrRepr(pyc.Slice(obs.Output, 0, 80))
+		detail = fmt.Sprintf("got %q", truncate(obs.Output, 80))
 	}
 	return Result{Check: label(spec, "equals"), Passed: ok, Detail: detail}, nil
 }
 
-func toolCalled(spec *pyc.Object, obs Observation) (Result, error) {
-	name, err := need(spec, "name")
+func jsonText(v any) string {
+	b, _ := schema.Marshal(v)
+	return string(b)
+}
+
+func toolCalled(spec schema.Check, obs Observation) (Result, error) {
+	name, err := text(spec, "name")
 	if err != nil {
 		return Result{}, err
 	}
-	wantV := spec.GetOr("args", nil)
-	if !pyc.Truthy(wantV) {
-		wantV = pyc.NewObject()
+	want, isMap := spec["args"].(map[string]any)
+	if a, ok := spec["args"]; ok && a != nil && !isMap {
+		return Result{}, errors.New("parameter 'args' must be an object")
 	}
-	want, isObj := wantV.(*pyc.Object)
-	if !isObj {
-		return Result{}, fmt.Errorf("'%s' object has no attribute 'items'", pyc.TypeName(wantV))
-	}
-	var calls []any
+	var calledWith []map[string]any
 	for _, c := range obs.ToolCalls {
-		if pyc.Equal(field(c, "name"), name) {
-			calls = append(calls, c)
+		if c.Name != name {
+			continue
 		}
-	}
-	ok := false
-	for _, c := range calls {
-		got, _ := field(c, "arguments").(*pyc.Object)
-		if got == nil {
-			got = pyc.NewObject()
+		if argsMatch(want, c.Arguments) {
+			return Result{Check: label(spec, toolCalledText(name, want)), Passed: true}, nil
 		}
-		if argsMatch(want, got) {
-			ok = true
-			break
-		}
+		calledWith = append(calledWith, c.Arguments)
 	}
-	text := "tool_called " + pyc.Str(name)
-	if want.Len() > 0 {
-		text += " " + pyc.Dumps(want, pyc.DumpOpts{SortKeys: true, EnsureASCII: true})
+	detail := fmt.Sprintf("tools used: %v", toolNames(obs))
+	if len(calledWith) > 0 {
+		detail = "called with " + jsonText(calledWith[:min(3, len(calledWith))])
 	}
-	detail := ""
-	if !ok {
-		if len(calls) > 0 {
-			args := []any{}
-			for _, c := range calls {
-				args = append(args, field(c, "arguments"))
-			}
-			if len(args) > 3 {
-				args = args[:3]
-			}
-			detail = "called with " + pyc.Repr(args)
-		} else {
-			detail = "tools used: " + pyc.Repr(toolNames(obs))
-		}
-	}
-	return Result{Check: label(spec, text), Passed: ok, Detail: detail}, nil
+	return Result{Check: label(spec, toolCalledText(name, want)), Detail: detail}, nil
 }
 
-func toolNotCalled(spec *pyc.Object, obs Observation) (Result, error) {
-	name, err := need(spec, "name")
+func toolCalledText(name string, want map[string]any) string {
+	if len(want) == 0 {
+		return "tool_called " + name
+	}
+	return "tool_called " + name + " " + jsonText(want)
+}
+
+func toolNotCalled(spec schema.Check, obs Observation) (Result, error) {
+	name, err := text(spec, "name")
 	if err != nil {
 		return Result{}, err
 	}
 	n := 0
 	for _, u := range toolNames(obs) {
-		if pyc.Equal(u, name) {
+		if u == name {
 			n++
 		}
 	}
@@ -350,240 +301,159 @@ func toolNotCalled(spec *pyc.Object, obs Observation) (Result, error) {
 	if n > 0 {
 		detail = fmt.Sprintf("called %d time(s)", n)
 	}
-	return Result{Check: label(spec, "tool_not_called "+pyc.Str(name)), Passed: n == 0, Detail: detail}, nil
+	return Result{Check: label(spec, "tool_not_called "+name), Passed: n == 0, Detail: detail}, nil
 }
 
-func toolOrder(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "names")
-	if err != nil {
-		return Result{}, err
-	}
-	names, err := pyc.List(raw)
+func toolOrder(spec schema.Check, obs Observation) (Result, error) {
+	names, err := strList(spec, "names", true)
 	if err != nil {
 		return Result{}, err
 	}
 	used := toolNames(obs)
 	i := 0
 	for _, u := range used {
-		if i < len(names) && pyc.Equal(u, names[i]) {
+		if i < len(names) && u == names[i] {
 			i++
 		}
 	}
 	ok := i == len(names)
-	strs := make([]string, len(names))
-	for k, n := range names {
-		s, isStr := n.(string)
-		if !isStr {
-			return Result{}, fmt.Errorf("sequence item %d: expected str instance, %s found", k, pyc.TypeName(n))
-		}
-		strs[k] = s
-	}
 	detail := ""
 	if !ok {
-		detail = "tools used: " + pyc.Repr(used)
+		detail = fmt.Sprintf("tools used: %v", used)
 	}
-	return Result{Check: label(spec, "tool_order "+strings.Join(strs, " > ")), Passed: ok, Detail: detail}, nil
+	return Result{Check: label(spec, "tool_order "+strings.Join(names, " > ")), Passed: ok, Detail: detail}, nil
 }
 
-func maxToolCalls(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "max")
+func maxToolCalls(spec schema.Check, obs Observation) (Result, error) {
+	m, err := number(spec, "max", nil)
 	if err != nil {
 		return Result{}, err
 	}
-	m, err := PyInt(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	n := int64(len(obs.ToolCalls))
-	return Result{Check: label(spec, fmt.Sprintf("max_tool_calls %d", m)), Passed: n <= m, Detail: fmt.Sprintf("%d calls", n)}, nil
+	n := len(obs.ToolCalls)
+	return Result{Check: label(spec, "max_tool_calls "+fmtNum(m)), Passed: float64(n) <= m, Detail: fmt.Sprintf("%d calls", n)}, nil
 }
 
-// NumbersIn returns every standalone number in text, reproducing the Python pattern
-// (?<![\w.-])-?\d[\d,]*(?:\.\d+)?(?![\w]) and its backtracking, which RE2 cannot express.
+// numberRE finds a number followed by a non-word character or the end. The group is the
+// number; RE2 has no lookarounds, so NumbersIn checks the character before by hand.
+var numberRE = regexp.MustCompile(`(-?[0-9][0-9,]*(?:\.[0-9]+)?)(?:[^\pL\pN_]|$)`)
+
+func isWord(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r) }
+
+// NumbersIn returns every standalone number in text: not part of a word, an id such as
+// BK-1042, or a version such as v2.0. Thousands separators are ignored.
 func NumbersIn(text string) []float64 {
-	r := []rune(text)
-	n := len(r)
 	out := []float64{}
-	for i := 0; i < n; {
-		end := matchNumber(r, i)
-		if end < 0 {
-			i++
+	for pos := 0; pos < len(text); {
+		m := numberRE.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			break
+		}
+		start, end := pos+m[2], pos+m[3]
+		prev, _ := utf8.DecodeLastRuneInString(text[:start])
+		if start > 0 && (isWord(prev) || prev == '.' || prev == '-') {
+			pos = start + 1
 			continue
 		}
-		var b strings.Builder
-		for _, c := range r[i:end] {
-			if c != ',' {
-				b.WriteRune(c)
-			}
-		}
-		if f, err := PyFloat(b.String()); err == nil {
+		if f, err := strconv.ParseFloat(strings.ReplaceAll(text[start:end], ",", ""), 64); err == nil {
 			out = append(out, f)
 		}
-		i = end
+		pos = end
 	}
 	return out
 }
 
-func matchNumber(r []rune, i int) int {
-	n := len(r)
-	if i > 0 && (pyc.IsWord(r[i-1]) || r[i-1] == '.' || r[i-1] == '-') {
-		return -1
-	}
-	j := i
-	if j < n && r[j] == '-' {
-		j++
-	}
-	if j >= n || !pyc.IsDecimal(r[j]) {
-		return -1
-	}
-	j++
-	run := 0
-	for j+run < n && (pyc.IsDecimal(r[j+run]) || r[j+run] == ',') {
-		run++
-	}
-	notWordAt := func(k int) bool { return k >= n || !pyc.IsWord(r[k]) }
-	for l := run; l >= 0; l-- {
-		k := j + l
-		if k+1 < n && r[k] == '.' && pyc.IsDecimal(r[k+1]) {
-			d := 0
-			for k+1+d < n && pyc.IsDecimal(r[k+1+d]) {
-				d++
-			}
-			for ; d >= 1; d-- {
-				if notWordAt(k + 1 + d) {
-					return k + 1 + d
-				}
-			}
-		}
-		if notWordAt(k) {
-			return k
-		}
-	}
-	return -1
-}
+var defaultTol = 0.01
 
-func numberCheck(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "value")
+func numberCheck(spec schema.Check, obs Observation) (Result, error) {
+	v, err := number(spec, "value", nil)
 	if err != nil {
 		return Result{}, err
 	}
-	v, err := PyFloat(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	tol, err := PyFloat(spec.GetOr("tol", 0.01))
+	tol, err := number(spec, "tol", &defaultTol)
 	if err != nil {
 		return Result{}, err
 	}
 	nums := NumbersIn(obs.Output)
-	ok := false
 	for _, x := range nums {
 		if math.Abs(x-v) <= tol+1e-9 {
-			ok = true
-			break
+			return Result{Check: label(spec, "number "+fmtNum(v)), Passed: true}, nil
 		}
 	}
-	detail := ""
-	if !ok {
-		if len(nums) > 8 {
-			nums = nums[:8]
-		}
-		detail = "numbers in output: " + pyc.Repr(nums)
-	}
-	return Result{Check: label(spec, "number "+pyc.Str(raw)), Passed: ok, Detail: detail}, nil
+	detail := fmt.Sprintf("numbers in output: %v", nums[:min(8, len(nums))])
+	return Result{Check: label(spec, "number "+fmtNum(v)), Detail: detail}, nil
 }
 
-func isPySpace(r rune) bool { return pyc.Strip(string(r)) == "" }
-
-// ParseJSON is the Python _parse_json: strip, drop a ``` or ```json fence, json.loads.
+// ParseJSON parses text as JSON after dropping surrounding space and a ``` or ```json fence.
 func ParseJSON(text string) (any, error) {
-	t := pyc.Strip(text)
-	if strings.HasPrefix(t, "```") {
-		rest := strings.TrimPrefix(t, "```")
+	t := strings.TrimSpace(text)
+	if rest, ok := strings.CutPrefix(t, "```"); ok {
 		rest = strings.TrimPrefix(rest, "json")
-		rest = strings.TrimLeftFunc(rest, isPySpace)
-		if strings.HasSuffix(rest, "```") {
-			rest = strings.TrimRightFunc(strings.TrimSuffix(rest, "```"), isPySpace)
-		}
-		t = rest
+		t = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "```"))
 	}
-	return pyc.Loads(t)
+	var v any
+	err := json.Unmarshal([]byte(t), &v)
+	return v, err
 }
 
-func jsonValid(spec *pyc.Object, obs Observation) (Result, error) {
+func jsonValid(spec schema.Check, obs Observation) (Result, error) {
 	if _, err := ParseJSON(obs.Output); err != nil {
-		return Result{Check: label(spec, "json_valid"), Passed: false, Detail: err.(*pyc.JSONError).Msg}, nil
+		return Result{Check: label(spec, "json_valid"), Detail: err.Error()}, nil
 	}
 	return Result{Check: label(spec, "json_valid"), Passed: true}, nil
 }
 
-func jsonKeys(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "keys")
+func jsonKeys(spec schema.Check, obs Observation) (Result, error) {
+	keys, err := strList(spec, "keys", true)
 	if err != nil {
 		return Result{}, err
 	}
-	keys, err := pyc.List(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	lbl := label(spec, "json_keys "+pyc.Repr(keys))
+	lbl := label(spec, fmt.Sprintf("json_keys %v", keys))
 	data, err := ParseJSON(obs.Output)
 	if err != nil {
-		return Result{Check: lbl, Passed: false, Detail: "not JSON: " + err.(*pyc.JSONError).Msg}, nil
+		return Result{Check: lbl, Detail: "not JSON: " + err.Error()}, nil
 	}
-	obj, ok := data.(*pyc.Object)
+	obj, ok := data.(map[string]any)
 	if !ok {
-		return Result{Check: lbl, Passed: false, Detail: "not a JSON object"}, nil
+		return Result{Check: lbl, Detail: "not a JSON object"}, nil
 	}
-	missing := []any{}
+	var missing []string
 	for _, k := range keys {
-		s, isStr := k.(string)
-		if !isStr || !obj.Has(s) {
+		if _, ok := obj[k]; !ok {
 			missing = append(missing, k)
 		}
 	}
-	detail := ""
 	if len(missing) > 0 {
-		detail = "missing " + pyc.Repr(missing)
+		return Result{Check: lbl, Detail: fmt.Sprintf("missing %v", missing)}, nil
 	}
-	return Result{Check: lbl, Passed: len(missing) == 0, Detail: detail}, nil
+	return Result{Check: lbl, Passed: true}, nil
 }
 
-func maxLength(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "chars")
+func maxLength(spec schema.Check, obs Observation) (Result, error) {
+	m, err := number(spec, "chars", nil)
 	if err != nil {
 		return Result{}, err
 	}
-	m, err := PyInt(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	n := int64(pyc.Len(obs.Output))
-	return Result{Check: label(spec, fmt.Sprintf("max_length %d", m)), Passed: n <= m, Detail: fmt.Sprintf("%d chars", n)}, nil
+	n := utf8.RuneCountInString(obs.Output)
+	return Result{Check: label(spec, "max_length "+fmtNum(m)), Passed: float64(n) <= m, Detail: fmt.Sprintf("%d chars", n)}, nil
 }
 
-func isRefusal(spec *pyc.Object, text string) (bool, error) {
-	var pats []any
-	if p := spec.GetOr("patterns", nil); pyc.Truthy(p) {
-		var err error
-		if pats, err = pyc.List(p); err != nil {
-			return false, err
-		}
-	} else {
-		for _, s := range DefaultRefusal {
-			pats = append(pats, s)
-		}
+func isRefusal(spec schema.Check, text string) (bool, error) {
+	pats, err := strList(spec, "patterns", false)
+	if err != nil {
+		return false, err
 	}
+	if len(pats) == 0 {
+		pats = DefaultRefusal
+	}
+	found := false
 	for _, p := range pats {
 		re, err := compile(p)
 		if err != nil {
 			return false, err
 		}
-		if re.MatchString(text) {
-			return true, nil
-		}
+		found = found || re.MatchString(text)
 	}
-	return false, nil
+	return found, nil
 }
 
 func refusalCheck(want bool) Func {
@@ -591,7 +461,7 @@ func refusalCheck(want bool) Func {
 	if !want {
 		name = "no_refusal"
 	}
-	return func(spec *pyc.Object, obs Observation) (Result, error) {
+	return func(spec schema.Check, obs Observation) (Result, error) {
 		r, err := isRefusal(spec, obs.Output)
 		if err != nil {
 			return Result{}, err
@@ -600,84 +470,64 @@ func refusalCheck(want bool) Func {
 	}
 }
 
-func maxLatency(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "max")
-	if err != nil {
-		return Result{}, err
+// maxMeasure is max_latency_ms and max_cost_usd: a limit on a number the target reports.
+func maxMeasure(name, missing string, get func(Observation) *float64, format func(float64) string) Func {
+	return func(spec schema.Check, obs Observation) (Result, error) {
+		m, err := number(spec, "max", nil)
+		if err != nil {
+			return Result{}, err
+		}
+		lbl := label(spec, name+" "+fmtNum(m))
+		v := get(obs)
+		if v == nil {
+			return Result{Check: lbl, Detail: "target reported no " + missing}, nil
+		}
+		return Result{Check: lbl, Passed: *v <= m, Detail: format(*v)}, nil
 	}
-	m, err := PyFloat(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	lbl := label(spec, "max_latency_ms "+pyc.FormatG(m))
-	if obs.LatencyMs == nil {
-		return Result{Check: lbl, Passed: false, Detail: "target reported no latency"}, nil
-	}
-	l := pyc.F(obs.LatencyMs)
-	return Result{Check: lbl, Passed: l <= m, Detail: pyc.FmtF(l, 0, false) + " ms"}, nil
 }
 
-func maxCost(spec *pyc.Object, obs Observation) (Result, error) {
-	raw, err := need(spec, "max")
-	if err != nil {
-		return Result{}, err
-	}
-	m, err := PyFloat(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	lbl := label(spec, "max_cost_usd "+pyc.FormatG(m))
-	if obs.CostUSD == nil {
-		return Result{Check: lbl, Passed: false, Detail: "target reported no cost"}, nil
-	}
-	c := pyc.F(obs.CostUSD)
-	return Result{Check: lbl, Passed: c <= m, Detail: "$" + pyc.FmtF(c, 5, false)}, nil
-}
+var (
+	maxLatency = maxMeasure("max_latency_ms", "latency", func(o Observation) *float64 { return o.LatencyMs },
+		func(v float64) string { return fmt.Sprintf("%.0f ms", v) })
+	maxCost = maxMeasure("max_cost_usd", "cost", func(o Observation) *float64 { return o.CostUSD },
+		func(v float64) string { return fmt.Sprintf("$%.5f", v) })
+)
 
-func unknown(t any) error {
-	return fmt.Errorf("unknown check type '%s'; known: %s", pyc.Str(t), strings.Join(Names(), ", "))
-}
-
-func lookup(spec *pyc.Object) (Func, error) {
-	t := spec.GetOr("type", nil)
-	s, _ := t.(string)
-	fn, ok := Registry[s]
+func lookup(spec schema.Check) (Func, error) {
+	fn, ok := Registry[spec.Type()]
 	if !ok {
-		return nil, unknown(t)
+		return nil, fmt.Errorf("unknown check type '%s'; known: %s", spec.Type(), strings.Join(Names(), ", "))
 	}
 	return fn, nil
 }
 
-// ValidateSpec rejects unknown types, missing parameters and invalid regexes without
-// needing a real observation.
-func ValidateSpec(spec *pyc.Object) error {
+func runOne(spec schema.Check, obs Observation) (Result, error) {
 	fn, err := lookup(spec)
 	if err != nil {
-		return err
+		return Result{}, err
 	}
-	t := pyc.Str(spec.GetOr("type", nil))
-	_, err = fn(spec, Observation{Output: "", ToolCalls: []any{}, LatencyMs: 0.0, CostUSD: 0.0})
-	var re *RegexError
-	if errors.As(err, &re) {
-		return fmt.Errorf("check '%s': invalid regex (%v)", t, re.Err)
-	}
+	r, err := fn(spec, obs)
 	if err != nil {
-		return fmt.Errorf("check '%s': %v", t, err)
+		return Result{}, fmt.Errorf("check '%s': %w", spec.Type(), err)
 	}
-	return nil
+	return r, nil
+}
+
+// ValidateSpec rejects unknown types, missing parameters and invalid regexes without
+// needing a real observation.
+func ValidateSpec(spec schema.Check) error {
+	zero := 0.0
+	_, err := runOne(spec, Observation{LatencyMs: &zero, CostUSD: &zero})
+	return err
 }
 
 // Run runs every check in order.
-func Run(specs []*pyc.Object, obs Observation) ([]Result, error) {
+func Run(specs []schema.Check, obs Observation) ([]Result, error) {
 	out := make([]Result, 0, len(specs))
 	for _, spec := range specs {
-		fn, err := lookup(spec)
+		r, err := runOne(spec, obs)
 		if err != nil {
 			return nil, err
-		}
-		r, err := fn(spec, obs)
-		if err != nil {
-			return nil, fmt.Errorf("check '%s': %w", pyc.Str(spec.GetOr("type", nil)), err)
 		}
 		out = append(out, r)
 	}

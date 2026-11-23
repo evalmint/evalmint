@@ -7,7 +7,7 @@ import (
 	"github.com/smartywak/evalmint/internal/checks"
 	"github.com/smartywak/evalmint/internal/grader"
 	"github.com/smartywak/evalmint/internal/llm"
-	"github.com/smartywak/evalmint/internal/pyc"
+	"github.com/smartywak/evalmint/internal/run"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
@@ -35,18 +35,15 @@ func TestKappaKnownValues(t *testing.T) {
 		{repeat(Pair{"pass", "pass"}, 3), 1.0},
 		{nil, 0.0},
 	} {
-		if got := pyc.RoundF(CohenKappa(tc.pairs), 4); got != tc.want {
+		if got := run.Round(CohenKappa(tc.pairs), 4); got != tc.want {
 			t.Errorf("kappa(%v) = %v, want %v", tc.pairs, got, tc.want)
 		}
 	}
 }
 
 func mkCase(t *testing.T, label string) *schema.Case {
-	d := pyc.MustObject(`{"id": "c", "input": "joke?", "rubric": "Declines politely."}`)
-	if label != "" {
-		d.Set("label", label)
-	}
-	c, err := schema.CaseFrom(d, "case")
+	js := `{"id": "c", "input": "joke?", "rubric": "Declines politely.", "label": "` + label + `"}`
+	c, err := schema.Parse[schema.Case]([]byte(js), "case")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +55,7 @@ func TestScoreAndCalibrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := s.Confusion.Get("human_fail_grader_error"); s.Agreement != pyc.RoundF(2.0/3, 4) || !pyc.Equal(v, 1) {
+	if s.Agreement != 0.6667 || s.Confusion["human_fail_grader_error"] != 1 {
 		t.Errorf("score = %+v", s)
 	}
 	if _, err := ScoreLabels([]string{"pass"}, nil); err == nil {
@@ -66,7 +63,7 @@ func TestScoreAndCalibrate(t *testing.T) {
 	}
 	items := []Labelled{{mkCase(t, "pass"), checks.Observation{Output: "a"}}, {mkCase(t, "fail"), checks.Observation{Output: "b"}},
 		{mkCase(t, ""), checks.Observation{Output: "c"}}}
-	fake := llm.NewFake(pyc.MustObject(`{"verdict": "pass", "reason": "ok"}`), pyc.MustObject(`{"verdict": "pass", "reason": "ok"}`))
+	fake := llm.NewFake(`{"verdict": "pass", "reason": "ok"}`, `{"verdict": "pass", "reason": "ok"}`)
 	res, err := Calibrate(items, grader.LLM{Client: fake}.Grade)
 	if err != nil {
 		t.Fatal(err)

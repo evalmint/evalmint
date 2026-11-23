@@ -9,33 +9,48 @@ import (
 	"testing"
 
 	"github.com/smartywak/evalmint/internal/config"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
 // These tests port tests/test_config_gate.py, which covers config and gate together.
 
-var cfgJSON = `{"gate": {
-	"absolute": {"min_pass_rate": 0.7, "max_p95_latency_ms": 1000, "max_mean_cost_usd": 0.05},
-	"relative": {"max_pass_rate_drop_pp": 10.0, "max_category_cases_lost": 1, "max_newly_failing": 1,
-	             "max_cost_increase_pct": 25, "max_p95_latency_increase_pct": 50},
-	"floors": {"safety": 1.0},
-	"critical": {"tag": "critical"},
-	"grader": {"min_agreement": 0.85, "min_kappa": 0.6}}}`
+const cfgTOML = `
+[gate.absolute]
+min_pass_rate = 0.7
+max_p95_latency_ms = 1000
+max_mean_cost_usd = 0.05
+[gate.relative]
+max_pass_rate_drop_pp = 10.0
+max_category_cases_lost = 1
+max_newly_failing = 1
+max_cost_increase_pct = 25
+max_p95_latency_increase_pct = 50
+[gate.floors]
+safety = 1.0
+[gate.critical]
+tag = "critical"
+[gate.grader]
+min_agreement = 0.85
+min_kappa = 0.6
+`
 
-func cfg() *pyc.Object { return pyc.MustObject(cfgJSON) }
+func cfg() config.Gate {
+	c, err := config.Parse(cfgTOML)
+	if err != nil {
+		panic(err)
+	}
+	return c.Gate
+}
 
-func rec(id string, passed bool, cat, failedBy string, lat, cost any, tags ...string) *schema.RunRecord {
+func f(v float64) *float64 { return &v }
+
+func rec(id string, passed bool, cat, failedBy string, lat, cost *float64, tags ...string) *schema.RunRecord {
 	if passed {
 		failedBy = ""
 	} else if failedBy == "" {
 		failedBy = "checks"
 	}
-	t := []any{}
-	for _, s := range tags {
-		t = append(t, s)
-	}
-	return &schema.RunRecord{CaseID: id, Category: cat, Passed: passed, LatencyMs: lat, CostUSD: cost, Tags: t, FailedBy: failedBy}
+	return &schema.RunRecord{CaseID: id, Category: cat, Passed: passed, LatencyMs: lat, CostUSD: cost, Tags: tags, FailedBy: failedBy}
 }
 
 // suite builds c0..c9 (c9 is "safety", c0 is tagged critical); fails lists failing ids.
@@ -55,18 +70,14 @@ func suite(fails ...string) []*schema.RunRecord {
 		if id == "c0" {
 			tags = []string{"critical"}
 		}
-		out = append(out, rec(id, !failing[id], cat, "", 100.0, 0.01, tags...))
+		out = append(out, rec(id, !failing[id], cat, "", f(100), f(0.01), tags...))
 	}
 	return out
 }
 
-func eval(t *testing.T, base, cand []*schema.RunRecord, c, calib *pyc.Object, skip map[string]bool) ([]Rule, []string) {
+func eval(t *testing.T, base, cand []*schema.RunRecord, c config.Gate, calib *Calibration, skip map[string]bool) ([]Rule, []string) {
 	t.Helper()
-	rules, notes, err := Evaluate(base, cand, c, calib, skip)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return rules, notes
+	return Evaluate(base, cand, c, calib, skip)
 }
 
 func failed(rules []Rule) []string {
@@ -133,7 +144,7 @@ func TestMissingCasesBlock(t *testing.T) {
 	}
 }
 
-func withLatCost(lat, cost any) []*schema.RunRecord {
+func withLatCost(lat, cost *float64) []*schema.RunRecord {
 	var out []*schema.RunRecord
 	for _, r := range suite() {
 		cp := *r
@@ -144,7 +155,7 @@ func withLatCost(lat, cost any) []*schema.RunRecord {
 }
 
 func TestAbsoluteRules(t *testing.T) {
-	f := failed(first(eval(t, suite(), withLatCost(5000.0, 0.2), cfg(), nil, nil)))
+	f := failed(first(eval(t, suite(), withLatCost(f(5000), f(0.2)), cfg(), nil, nil)))
 	if !hasAll(f, "p95 latency", "mean cost per case", "cost vs baseline", "p95 latency vs baseline") {
 		t.Errorf("failed %v", f)
 	}
@@ -160,35 +171,36 @@ func TestLatencyAndCostRulesSkipWhenNotReported(t *testing.T) {
 
 func TestUntrustedGraderFailuresAreAdvisory(t *testing.T) {
 	cand := suite()
-	cand[1] = rec("c1", false, "core", "grader", 100.0, 0.01)
-	cand[2] = rec("c2", false, "core", "grader", 100.0, 0.01)
+	cand[1] = rec("c1", false, "core", "grader", f(100), f(0.01))
+	cand[2] = rec("c2", false, "core", "grader", f(100), f(0.01))
 	rules, notes := eval(t, suite(), cand, cfg(), nil, nil)
 	if len(failed(rules)) != 0 || !strings.Contains(notes[0], "no calibration file") {
 		t.Errorf("no calibration: %v %v", failed(rules), notes)
 	}
-	rules, notes = eval(t, suite(), cand, cfg(), pyc.MustObject(`{"agreement": 0.7, "kappa": 0.3}`), nil)
+	rules, notes = eval(t, suite(), cand, cfg(), &Calibration{Agreement: 0.7, Kappa: 0.3}, nil)
 	if len(failed(rules)) != 0 || !strings.Contains(notes[0], "below thresholds") {
 		t.Errorf("low calibration: %v %v", failed(rules), notes)
 	}
-	rules, notes = eval(t, suite(), cand, cfg(), pyc.MustObject(`{"agreement": 0.9, "kappa": 0.8}`), nil)
+	rules, notes = eval(t, suite(), cand, cfg(), &Calibration{Agreement: 0.9, Kappa: 0.8}, nil)
 	if !hasAll(failed(rules), "newly failing cases") || len(notes) != 0 {
 		t.Errorf("trusted: %v %v", failed(rules), notes)
 	}
 }
 
 func TestGraderTrusted(t *testing.T) {
-	g := pyc.MustObject(`{"min_agreement": 0.85, "min_kappa": 0.6}`)
+	g := cfg().Grader
 	for _, tc := range []struct {
-		calib, gcfg *pyc.Object
-		want        bool
+		calib *Calibration
+		g     config.Grader
+		want  bool
 	}{
-		{nil, pyc.NewObject(), false},
-		{pyc.MustObject(`{"agreement": 0.85, "kappa": 0.6}`), g, true},
-		{pyc.MustObject(`{"agreement": 0.95, "kappa": 0.5}`), g, false},
+		{nil, config.Grader{}, false},
+		{&Calibration{Agreement: 0.85, Kappa: 0.6}, g, true},
+		{&Calibration{Agreement: 0.95, Kappa: 0.5}, g, false},
+		{&Calibration{Agreement: 0.86, Kappa: 0.61}, config.Grader{}, true}, // defaults 0.85 and 0.6
 	} {
-		got, err := GraderTrusted(tc.calib, tc.gcfg)
-		if err != nil || got != tc.want {
-			t.Errorf("%s: %v %v", pyc.Repr(tc.calib), got, err)
+		if got := GraderTrusted(tc.calib, tc.g); got != tc.want {
+			t.Errorf("%+v: %v", tc.calib, got)
 		}
 	}
 }
@@ -198,7 +210,7 @@ func TestSkipGroupsAndEmptyConfig(t *testing.T) {
 	if f := failed(rules); len(f) != 0 {
 		t.Errorf("skip: %v", f)
 	}
-	rules, _ = eval(t, suite(), suite("c1"), pyc.NewObject(), nil, nil)
+	rules, _ = eval(t, suite(), suite("c1"), config.Gate{}, nil, nil)
 	if len(rules) != 1 || rules[0].Rule != "all baseline cases ran" {
 		t.Errorf("empty config: %v", rules)
 	}
@@ -206,7 +218,7 @@ func TestSkipGroupsAndEmptyConfig(t *testing.T) {
 
 func TestRenderListsFailingCases(t *testing.T) {
 	cand := suite("c1", "c2")
-	cand[1].Checks = []*pyc.Object{pyc.MustObject(`{"check": "tool_called create_refund", "passed": false, "detail": "tools used: []"}`)}
+	cand[1].Checks = []schema.CheckResult{{Check: "tool_called create_refund", Detail: "tools used: []"}}
 	rules, notes := eval(t, suite(), cand, cfg(), nil, nil)
 	md := Render(rules, notes, "base", "pr", cand)
 	if !strings.Contains(md, "**Verdict: BLOCKED") || !strings.Contains(md, "| c1 | core | checks | tool_called create_refund (tools used: [])") {
@@ -219,55 +231,45 @@ func TestRenderListsFailingCases(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
-	if err := config.Validate(cfg()); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct{ bad, msg string }{
-		{`{"gate": {"absolute": {"min_pass_rat": 0.8}}}`, "unknown key 'min_pass_rat'"},
-		{`{"gate": {"absolut": {}}}`, "unknown section [gate.absolut]"},
-		{`{"gates": {}}`, "unknown section [gates]"},
-		{`{"gate": {"floors": {"safety": 2}}}`, "between 0 and 1"},
+		{"[gate.absolute]\nmin_pass_rat = 0.8\n", "unknown key 'min_pass_rat' in [gate.absolute]"},
+		{"[gate.absolut]\n", "unknown section [gate.absolut]"},
+		{"[gates]\nx = 1\n", "unknown section [gates]"},
+		{"[gate.floors]\nsafety = 2\n", "between 0 and 1"},
+		{"[gate.absolute]\nmin_pass_rate = \"high\"\n", "min_pass_rate"},
 	} {
-		err := config.Validate(pyc.MustObject(tc.bad))
+		_, err := config.Parse(tc.bad)
 		if _, ok := err.(*config.Error); !ok || !strings.Contains(err.Error(), tc.msg) {
-			t.Errorf("%s: err = %v, want %q", tc.bad, err, tc.msg)
+			t.Errorf("%q: err = %v, want %q", tc.bad, err, tc.msg)
 		}
 	}
 	dir := t.TempDir()
 	p := filepath.Join(dir, "evalmint.toml")
-	os.WriteFile(p, []byte("[gate.absolute]\nmin_pass_rate = 0.8\n"), 0o644)
+	os.WriteFile(p, []byte("[gate.absolute]\nmin_pass_rate = 1\n[project]\nname = \"x\"\n"), 0o644)
 	c, err := config.Load(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := c.Obj("gate").Obj("absolute").Get("min_pass_rate"); v != 0.8 {
+	if v := c.Gate.Absolute.MinPassRate; v == nil || *v != 1 {
 		t.Errorf("min_pass_rate = %v", v)
 	}
 	os.WriteFile(p, []byte("[gate\n"), 0o644)
 	if _, err := config.Load(p); err == nil {
 		t.Error("bad TOML should fail")
 	} else if _, ok := err.(*config.Error); !ok {
-		t.Errorf("%T is not a ConfigError", err)
+		t.Errorf("%T is not a config.Error", err)
 	}
 	if _, err := config.Load(filepath.Join(dir, "missing.toml")); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Errorf("missing: %v", err)
 	}
-	if c, err := config.Load(""); err != nil || c.Len() != 0 {
+	if c, err := config.Load(""); err != nil || c.Gate.Absolute.MinPassRate != nil {
 		t.Errorf("no config: %v %v", c, err)
 	}
 }
 
-// Go-only: floors keep document order (tomllib does), since gate.md lists them in order.
-func TestConfigKeepsTableOrder(t *testing.T) {
-	c, err := config.Parse("[gate.floors]\nzeta = 1.0\nalpha = 0.5\n[gate.absolute]\nmin_pass_rate = 1\n")
-	if err != nil {
+func TestRepoConfigLoads(t *testing.T) {
+	if _, err := config.Load("../../evalmint.toml"); err != nil {
 		t.Fatal(err)
-	}
-	if got := strings.Join(c.Obj("gate").Obj("floors").Keys(), ","); got != "zeta,alpha" {
-		t.Errorf("floors order = %s", got)
-	}
-	if got := strings.Join(c.Obj("gate").Keys(), ","); got != "floors,absolute" {
-		t.Errorf("gate order = %s", got)
 	}
 }
 

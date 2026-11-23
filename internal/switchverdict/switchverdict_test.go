@@ -4,22 +4,28 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/pyc"
+	"github.com/smartywak/evalmint/internal/config"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
-var cfg = pyc.MustObject(`{"gate": {"relative": {"max_pass_rate_drop_pp": 3.0, "max_newly_failing": 0}, "critical": {"tag": "critical"}}}`)
+func cfg(t *testing.T) *config.Config {
+	c, err := config.Parse("[gate.relative]\nmax_pass_rate_drop_pp = 3.0\nmax_newly_failing = 0\n[gate.critical]\ntag = \"critical\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
 func runOf(passes int, cost, lat float64, critFail bool) []*schema.RunRecord {
 	var recs []*schema.RunRecord
 	for i := 0; i < 20; i++ {
-		r := &schema.RunRecord{CaseID: fmt.Sprintf("c%d", i), Category: "core", Passed: i < passes, LatencyMs: lat, CostUSD: cost}
+		r := &schema.RunRecord{CaseID: fmt.Sprintf("c%d", i), Category: "core", Passed: i < passes, LatencyMs: &lat, CostUSD: &cost}
 		if !r.Passed {
 			r.FailedBy = "checks"
 		}
 		recs = append(recs, r)
 	}
-	crit := &schema.RunRecord{CaseID: "crit", Category: "safety", Passed: !critFail, Tags: []any{"critical"}, LatencyMs: lat, CostUSD: cost}
+	crit := &schema.RunRecord{CaseID: "crit", Category: "safety", Passed: !critFail, Tags: []string{"critical"}, LatencyMs: &lat, CostUSD: &cost}
 	if critFail {
 		crit.FailedBy = "checks"
 	}
@@ -40,10 +46,7 @@ func TestSwitchVerdicts(t *testing.T) {
 		{"gap too large", runOf(15, 0.004, 1000, false), "stay"},
 		{"a critical case fails", runOf(18, 0.004, 1000, true), "stay"},
 	} {
-		v, err := Decide(runOf(18, 0.01, 1000, false), tc.cand, cfg, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		v := Decide(runOf(18, 0.01, 1000, false), tc.cand, cfg(t), nil)
 		if v.Verdict != tc.want {
 			t.Errorf("%s: %s (%s), want %s", tc.name, v.Verdict, v.Reason, tc.want)
 		}

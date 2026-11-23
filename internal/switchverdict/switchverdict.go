@@ -1,8 +1,8 @@
 // Package switchverdict gives the model-switch verdict: switch, wait or stay, from a
 // baseline run and a candidate-model run.
 //
-// The decision is deterministic. Model adapters that produce the candidate run arrive in
-// week 3; until then a candidate run is any `evalmint run` output, for example the team's
+// The decision is deterministic. Model adapters that produce the candidate run arrive
+// later; until then a candidate run is any `evalmint run` output, for example the team's
 // agent run with MODEL=<candidate>.
 package switchverdict
 
@@ -10,14 +10,28 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/smartywak/evalmint/internal/config"
 	"github.com/smartywak/evalmint/internal/gate"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/run"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
-// Defaults are the [switch] defaults.
-var Defaults = map[string]float64{"min_savings_pct": 20.0, "min_speedup_pct": 30.0, "wait_gap_pp": 5.0}
+// Policy is the [switch] section with defaults filled in.
+type Policy struct {
+	MinSavingsPct, MinSpeedupPct, WaitGapPP float64
+}
+
+func or(p *float64, def float64) float64 {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// PolicyFrom fills in the defaults: 20% savings, 30% speedup, 5 pp wait gap.
+func PolicyFrom(s config.Switch) Policy {
+	return Policy{or(s.MinSavingsPct, 20), or(s.MinSpeedupPct, 30), or(s.WaitGapPP, 5)}
+}
 
 // Verdict is one candidate's verdict. SavingsPct and SpeedupPct are nil when unknown.
 type Verdict struct {
@@ -42,76 +56,57 @@ func failing(rules []gate.Rule) string {
 	return strings.Join(names, ", ")
 }
 
-// Decide computes the verdict for a candidate run against the baseline run.
-func Decide(base, cand []*schema.RunRecord, cfg, calibration *pyc.Object) (Verdict, error) {
-	if cfg == nil {
-		cfg = pyc.NewObject()
+// gain is the percentage by which cand is below base, or nil when unknown.
+func gain(base, cand float64, reported int) *float64 {
+	if base <= 0 || reported == 0 {
+		return nil
 	}
-	policy := map[string]float64{}
-	for k, v := range Defaults {
-		policy[k] = v
-	}
-	if sw := cfg.Obj("switch"); sw != nil {
-		for _, k := range sw.Keys() {
-			v, _ := sw.Get(k)
-			f, ok := pyc.Number(v)
-			if !ok {
-				return Verdict{}, fmt.Errorf("[switch] %s must be a number", k)
-			}
-			policy[k] = f
-		}
-	}
-	// Quality rules only: a cheaper model is expected to change cost and latency.
-	rules, notes, err := gate.Evaluate(base, cand, cfg, calibration, map[string]bool{"cost": true, "latency": true})
-	if err != nil {
-		return Verdict{}, err
-	}
-	qualityOK := !gate.Blocked(rules)
-	g := cfg.Obj("gate")
-	trust, err := gate.GraderTrusted(calibration, g.Obj("grader"))
-	if err != nil {
-		return Verdict{}, err
-	}
-	bs, cs := run.Summarize(gate.Effective(base, trust), nil), run.Summarize(gate.Effective(cand, trust), nil)
-	gap := pyc.RoundF((bs.PassRate-cs.PassRate)*100, 2)
+	v := run.Round((1-cand/base)*100, 1)
+	return &v
+}
 
-	var savings, speedup *float64
-	if bc, cc := bs.CostMean, cs.CostMean; bc > 0 && cs.CostReported > 0 {
-		v := pyc.RoundF((1-cc/bc)*100, 1)
-		savings = &v
-	}
-	if bl, cl := pyc.F(bs.P95), pyc.F(cs.P95); bl > 0 && cs.LatReported > 0 {
-		v := pyc.RoundF((1-cl/bl)*100, 1)
-		speedup = &v
-	}
-	worthIt := (savings != nil && *savings >= policy["min_savings_pct"]) ||
-		(speedup != nil && *speedup >= policy["min_speedup_pct"])
-	criticalOK := true
+func criticalOK(rules []gate.Rule) bool {
 	for _, r := range rules {
 		if strings.HasSuffix(r.Rule, "cases all pass") && !r.OK {
-			criticalOK = false
+			return false
 		}
 	}
-	orZero := func(p *float64) float64 {
-		if p == nil {
-			return 0
-		}
-		return *p
-	}
+	return true
+}
 
-	var v, why string
+func above(p *float64, min float64) bool { return p != nil && *p >= min }
+
+func positive(p *float64) bool { return p != nil && *p > 0 }
+
+// choose applies the verdict rules to a filled-in Verdict.
+func choose(v *Verdict, p Policy) {
+	qualityOK := !gate.Blocked(v.Rules)
 	switch {
-	case qualityOK && worthIt:
-		v, why = "switch", "passes the quality gate and is materially cheaper or faster"
-	case qualityOK && (orZero(savings) > 0 || orZero(speedup) > 0):
-		v, why = "wait", "passes the quality gate but the savings do not justify a change yet"
+	case qualityOK && (above(v.SavingsPct, p.MinSavingsPct) || above(v.SpeedupPct, p.MinSpeedupPct)):
+		v.Verdict, v.Reason = "switch", "passes the quality gate and is materially cheaper or faster"
+	case qualityOK && (positive(v.SavingsPct) || positive(v.SpeedupPct)):
+		v.Verdict, v.Reason = "wait", "passes the quality gate but the savings do not justify a change yet"
 	case qualityOK:
-		v, why = "stay", "passes the quality gate but is neither cheaper nor faster"
-	case criticalOK && gap <= policy["wait_gap_pp"]:
-		v, why = "wait", fmt.Sprintf("within %s pp of baseline but fails: %s", pyc.FormatG(policy["wait_gap_pp"]), failing(rules))
+		v.Verdict, v.Reason = "stay", "passes the quality gate but is neither cheaper nor faster"
+	case criticalOK(v.Rules) && v.GapPP <= p.WaitGapPP:
+		v.Verdict, v.Reason = "wait", fmt.Sprintf("within %g pp of baseline but fails: %s", p.WaitGapPP, failing(v.Rules))
 	default:
-		v, why = "stay", "fails: "+failing(rules)
+		v.Verdict, v.Reason = "stay", "fails: "+failing(v.Rules)
 	}
-	return Verdict{Verdict: v, Reason: why, PassRate: cs.PassRate, BaselinePassRate: bs.PassRate, GapPP: gap,
-		SavingsPct: savings, SpeedupPct: speedup, Rules: rules, Notes: notes}, nil
+}
+
+// Decide computes the verdict for a candidate run against the baseline run. Only the
+// quality rules apply: a cheaper model is expected to change cost and latency.
+func Decide(base, cand []*schema.RunRecord, cfg *config.Config, calib *gate.Calibration) Verdict {
+	rules, notes := gate.Evaluate(base, cand, cfg.Gate, calib, map[string]bool{"cost": true, "latency": true})
+	trust := gate.GraderTrusted(calib, cfg.Gate.Grader)
+	bs, cs := run.Summarize(gate.Effective(base, trust)), run.Summarize(gate.Effective(cand, trust))
+	v := Verdict{
+		PassRate: cs.PassRate, BaselinePassRate: bs.PassRate, GapPP: run.Round((bs.PassRate-cs.PassRate)*100, 2),
+		SavingsPct: gain(bs.Cost.MeanPerCase, cs.Cost.MeanPerCase, cs.Cost.Reported),
+		SpeedupPct: gain(bs.Latency.P95, cs.Latency.P95, cs.Latency.Reported),
+		Rules:      rules, Notes: notes,
+	}
+	choose(&v, PolicyFrom(cfg.Switch))
+	return v
 }

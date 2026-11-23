@@ -1,100 +1,103 @@
 package schema
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/smartywak/evalmint/internal/pyc"
 )
 
-func traceDict(extra string) *pyc.Object {
-	d := pyc.MustObject(`{"id": "t1", "input": "hi", "output": "hello", "tool_calls": [{"name": "lookup", "arguments": {"id": 1}, "result": {"ok": true}}]}`)
+const baseTrace = `{"id": "t1", "input": "hi", "output": "hello", "tool_calls": [{"name": "lookup", "arguments": {"id": 1}, "result": {"ok": true}}]}`
+
+// merge returns base with the keys of extra set.
+func merge(t *testing.T, base, extra string) []byte {
+	t.Helper()
+	var b, e map[string]any
+	if err := json.Unmarshal([]byte(base), &b); err != nil {
+		t.Fatal(err)
+	}
 	if extra != "" {
-		e := pyc.MustObject(extra)
-		for _, k := range e.Keys() {
-			v, _ := e.Get(k)
-			d.Set(k, v)
+		if err := json.Unmarshal([]byte(extra), &e); err != nil {
+			t.Fatal(err)
 		}
 	}
-	return d
+	for k, v := range e {
+		b[k] = v
+	}
+	out, _ := json.Marshal(b)
+	return out
+}
+
+func parse[T any, P interface {
+	*T
+	Validate(string) error
+}](js []byte) (*T, error) {
+	v := new(T)
+	if err := json.Unmarshal(js, v); err != nil {
+		return nil, err
+	}
+	return v, P(v).Validate("x")
 }
 
 func TestTraceRoundTrip(t *testing.T) {
-	tr, err := TraceFrom(traceDict(`{"latency_ms": 120}`), "trace")
+	tr, err := parse[Trace](merge(t, baseTrace, `{"latency_ms": 120}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tr.ToolCalls[0].Name != "lookup" {
-		t.Errorf("name = %q", tr.ToolCalls[0].Name)
+	if tr.ToolCalls[0].Name != "lookup" || *tr.LatencyMs != 120 {
+		t.Errorf("trace = %+v", tr)
 	}
-	if got := *tr.ToolCalls[0].Result; got != `{"ok": true}` { // non-string results are serialized
+	if got := *tr.ToolCalls[0].Result; got != `{"ok":true}` { // non-string results are kept as JSON text
 		t.Errorf("result = %q", got)
 	}
-	back, err := TraceFrom(tr.ToObject(), "trace")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a, b := pyc.DumpsUnicode(tr.ToObject()), pyc.DumpsUnicode(back.ToObject()); a != b {
-		t.Errorf("round trip differs:\n%s\n%s", a, b)
-	}
-}
-
-func TestTraceIntIDBecomesString(t *testing.T) {
-	tr, err := TraceFrom(traceDict(`{"id": 7}`), "trace")
-	if err != nil || tr.ID != "7" {
-		t.Fatalf("id = %v, err = %v", tr, err)
+	b, _ := Marshal(tr)
+	back, err := parse[Trace](b)
+	if err != nil || !reflect.DeepEqual(tr, back) {
+		t.Errorf("round trip differs:\n%+v\n%+v (%v)", tr, back, err)
 	}
 }
 
 func TestTraceValidationErrors(t *testing.T) {
 	for _, tc := range []struct{ bad, msg string }{
 		{`{"input": ""}`, "'input'"},
-		{`{"output": null}`, "'output'"},
-		{`{"tool_calls": "x"}`, "'tool_calls'"},
+		{`{"tool_calls": "x"}`, "tool_calls"},
 		{`{"tool_calls": [{"arguments": {}}]}`, "tool_calls[0]"},
-		{`{"latency_ms": "fast"}`, "'latency_ms'"},
-		{`{"latency_ms": true}`, "'latency_ms'"},
+		{`{"latency_ms": "fast"}`, "latency_ms"},
+		{`{"latency_ms": true}`, "latency_ms"},
 	} {
-		_, err := TraceFrom(traceDict(tc.bad), "trace")
-		if _, ok := err.(*Error); !ok || !strings.Contains(err.Error(), tc.msg) {
-			t.Errorf("%s: err = %v, want SchemaError containing %q", tc.bad, err, tc.msg)
+		if _, err := parse[Trace](merge(t, baseTrace, tc.bad)); err == nil || !strings.Contains(err.Error(), tc.msg) {
+			t.Errorf("%s: err = %v, want one containing %q", tc.bad, err, tc.msg)
 		}
 	}
 }
 
+const baseCase = `{"id": "c1", "input": "x", "checks": [{"type": "contains", "value": "a"}]}`
+
 func TestCaseRequiresCheckOrRubric(t *testing.T) {
-	_, err := CaseFrom(pyc.MustObject(`{"id": "c1", "input": "x"}`), "case")
+	_, err := parse[Case]([]byte(`{"id": "c1", "input": "x"}`))
 	if err == nil || !strings.Contains(err.Error(), "at least one check or a rubric") {
 		t.Fatalf("err = %v", err)
 	}
-	c, err := CaseFrom(pyc.MustObject(`{"id": "c1", "input": "x", "rubric": "polite"}`), "case")
-	if err != nil || c.Rubric != "polite" {
-		t.Fatalf("c = %v, err = %v", c, err)
+	c, err := parse[Case]([]byte(`{"id": "c1", "input": "x", "rubric": "polite"}`))
+	if err != nil || c.Rubric != "polite" || c.Category != "general" || c.Status != "draft" {
+		t.Fatalf("c = %+v, err = %v", c, err)
 	}
 }
 
 func TestCaseValidationErrors(t *testing.T) {
 	for _, bad := range []string{`{"status": "live"}`, `{"label": "maybe"}`, `{"checks": [{"value": 1}]}`} {
-		d := pyc.MustObject(`{"id": "c1", "input": "x", "checks": [{"type": "contains", "value": "a"}]}`)
-		e := pyc.MustObject(bad)
-		for _, k := range e.Keys() {
-			v, _ := e.Get(k)
-			d.Set(k, v)
-		}
-		if _, err := CaseFrom(d, "case"); err == nil {
-			t.Errorf("%s: no error", bad)
-		} else if _, ok := err.(*Error); !ok {
-			t.Errorf("%s: %T is not a SchemaError", bad, err)
+		_, err := parse[Case](merge(t, baseCase, bad))
+		if _, ok := err.(*Error); !ok {
+			t.Errorf("%s: err = %v (%T), want *Error", bad, err, err)
 		}
 	}
 }
 
 func TestLoadCasesRejectsDuplicateIDs(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "cases.jsonl")
-	row := `{"id": "c1", "input": "x", "checks": [{"type": "contains", "value": "a"}]}`
-	if err := os.WriteFile(p, []byte(row+"\n"+row+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(baseCase+"\n"+baseCase+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadCases(p); err == nil || !strings.Contains(err.Error(), "duplicate case id") {
@@ -102,19 +105,30 @@ func TestLoadCasesRejectsDuplicateIDs(t *testing.T) {
 	}
 }
 
+func TestReadLinesSplitsOnNewlineOnly(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.jsonl")
+	os.WriteFile(p, []byte("a b\u0085c\r\n\n  \nd"), 0o644)
+	var got []string
+	ReadLines(p, func(n int, line []byte) error { got = append(got, string(line)); return nil })
+	if strings.Join(got, "|") != "a b\u0085c|d" {
+		t.Errorf("lines = %q", got)
+	}
+}
+
 func TestWriteJSONLAndRunRecordRoundTrip(t *testing.T) {
-	r := &RunRecord{CaseID: "c1", Category: "x", Passed: true,
-		Checks: []*pyc.Object{pyc.MustObject(`{"check": "a", "passed": true}`)}}
+	lat := 12.5
+	r := &RunRecord{CaseID: "c1", Category: "x", Passed: true, ToolCalls: []ToolCall{}, LatencyMs: &lat,
+		Checks: []CheckResult{{Check: "a", Passed: true}}, Tags: []string{"<critical>"}}
 	p := filepath.Join(t.TempDir(), "r.jsonl")
 	if _, err := WriteJSONL(p, []*RunRecord{r}); err != nil {
 		t.Fatal(err)
 	}
 	text, _ := os.ReadFile(p)
-	back, err := RunRecordFrom(pyc.MustLoads(string(text)))
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(string(text), `"<critical>"`) {
+		t.Errorf("HTML characters were escaped: %s", text)
 	}
-	if a, b := pyc.DumpsUnicode(r.ToObject()), pyc.DumpsUnicode(back.ToObject()); a != b {
-		t.Errorf("round trip differs:\n%s\n%s", a, b)
+	back := &RunRecord{}
+	if err := json.Unmarshal(text, back); err != nil || !reflect.DeepEqual(r, back) {
+		t.Errorf("round trip differs:\n%+v\n%+v (%v)", r, back, err)
 	}
 }

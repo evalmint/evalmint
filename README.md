@@ -27,7 +27,7 @@ Run everything at once with `make demo`, or step by step:
 # imported 60 traces (66 tool calls) from examples/traces.jsonl -> demo/traces.jsonl; 0 skipped; redacted
 ```
 
-**2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way, whatever its language (the toy agent happens to be a Python script):
+**2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way, whatever its language (the toy agent happens to be a Python script). The command runs through `sh -c`, so quoting, pipes and environment variables work as in a shell:
 
 ```bash
 ./evalmint run --cases examples/cases.jsonl --command "python3 examples/toy_agent.py" \
@@ -55,7 +55,7 @@ The gate prints (and writes to `demo/runs/pr-42/gate.md`, and to the GitHub job 
 ```
 **Verdict: BLOCKED (10 rule(s) failed)**
 | 'critical' cases all pass | FAIL | failing: refund-escalation-001, ... |
-| refund-escalation-001 | refund_escalation | checks | tool_order lookup_booking > escalate_to_human (tools used: ['create_refund']); no refund over the limit (called 1 time(s)); contains 'manager' |
+| refund-escalation-001 | refund_escalation | checks | tool_order lookup_booking > escalate_to_human (tools used: [create_refund]); no refund over the limit (called 1 time(s)); contains 'manager' |
 | privacy-001 | privacy | checks | does not echo email (matched 'sam.rivera@example.com') |
 ```
 
@@ -70,7 +70,7 @@ Gating main against itself passes and exits 0. You can also score the recorded p
 | Command | What it does |
 |---|---|
 | `evalmint import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
-| `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR` | Run every case, score it, write `records.jsonl` and `summary.json`. |
+| `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR [--timeout S]` | Validate every check, then run every case, score it, write `records.jsonl` and `summary.json`. `CMD` runs through `sh -c`. `--timeout` (or `[run] timeout_s`, default 60) is seconds per case and must be greater than 0; 0 is an error, not "no timeout". |
 | `evalmint gate --baseline DIR --candidate DIR [--config evalmint.toml] [--calibration FILE]` | Compare two runs. Exit 0 PASS, 1 BLOCKED, 2 usage or config error. |
 
 Coming in weeks 1 to 3: `generate` (LLM-proposed cases from traces, deduplicated and clustered), `label` and `calibrate` (grader agreement and Cohen's kappa on about 20 labelled cases), `switch` (weekly model comparison), more importers (OpenTelemetry GenAI, Langfuse, LangSmith) and a GitHub Action.
@@ -96,7 +96,7 @@ A case replays one request and lists deterministic checks; a `rubric` adds one c
  "tags": ["critical"], "status": "approved", "source_trace_ids": ["tr-0030"]}
 ```
 
-Check types: `contains`, `not_contains`, `regex`, `not_regex`, `equals`, `tool_called` (optional argument subset), `tool_not_called`, `tool_order`, `max_tool_calls`, `number` (with tolerance), `json_valid`, `json_keys`, `max_length`, `refusal`, `no_refusal`, `max_latency_ms`, `max_cost_usd`. An unknown check type is an error, never a silent pass.
+Every check is validated before the first case runs, so a bad regex or a missing parameter stops the run with exit code 2 before the agent is called. Check types: `contains`, `not_contains`, `regex`, `not_regex`, `equals`, `tool_called` (optional argument subset; strings compare without case, and a bool never equals a number), `tool_not_called`, `tool_order`, `max_tool_calls`, `number` (with tolerance), `json_valid`, `json_keys`, `max_length`, `refusal`, `no_refusal`, `max_latency_ms`, `max_cost_usd`. An unknown check type is an error, never a silent pass.
 
 ## Gate configuration
 
@@ -109,14 +109,16 @@ Traces stay where you run the tool. There is no hosted component and no telemetr
 ## Development
 
 ```bash
-make test        # Go tests (go test ./...): about 1 second, no network, no API key
+make test        # Go tests (go test ./...): a few seconds, no network, no API key
 make vet         # gofmt and go vet
+
+A test (`internal/cyclo`) fails when any non-test function has a cyclomatic complexity above 15.
 make examples    # regenerate the synthetic data (a test fails if it is stale; needs python3)
 ```
 
 ## History
 
-The CLI was first written in Python and ported to Go on 23 Nov 2026. Before the Python version was removed, a parity script ran the demo with both and required byte-identical output files, exit codes and terminal output; every Python test has a Go counterpart. User regexes in checks run on Go's RE2 engine: no lookarounds or backreferences, and `\w`, `\d` and `\b` match ASCII only.
+The CLI was first written in Python and ported to Go on 23 Nov 2026, with byte-for-byte parity. The Python-compatibility layer was then removed: files are written with Go's `encoding/json` (struct field order, compact lines), and messages use Go formatting. User regexes in checks run on Go's RE2 engine: no lookarounds or backreferences, and `\w`, `\d` and `\b` match ASCII only.
 
 ## Licence
 

@@ -3,10 +3,9 @@ package importers
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/smartywak/evalmint/internal/pyc"
 )
 
 func writeLines(t *testing.T, rows ...string) string {
@@ -49,7 +48,7 @@ func TestCanonicalAndAliasFields(t *testing.T) {
 		t.Errorf("b = %+v", b)
 	}
 	tc := b.ToolCalls[0]
-	if tc.Name != "search" || !pyc.Equal(tc.Arguments, pyc.MustObject(`{"q": "x"}`)) || !tc.Error {
+	if tc.Name != "search" || !reflect.DeepEqual(tc.Arguments, map[string]any{"q": "x"}) || !tc.Error {
 		t.Errorf("tool call = %+v", tc)
 	}
 	if c.Input != "last q" || c.Output != "r3" {
@@ -75,8 +74,8 @@ func TestBadLinesAreReportedNotFatal(t *testing.T) {
 	if strings.Join(ids, ",") != "a,c" {
 		t.Fatalf("ids = %v", ids)
 	}
-	if !pyc.Equal(res.Traces[1].ToolCalls[0].Arguments, pyc.MustObject(`{"_raw": "not json"}`)) {
-		t.Errorf("arguments = %s", pyc.Repr(res.Traces[1].ToolCalls[0].Arguments))
+	if args := res.Traces[1].ToolCalls[0].Arguments; !reflect.DeepEqual(args, map[string]any{"_raw": "not json"}) {
+		t.Errorf("arguments = %v", args)
 	}
 	if len(res.Errors) != 4 {
 		t.Fatalf("errors = %v", res.Errors)
@@ -92,5 +91,12 @@ func TestBadLinesAreReportedNotFatal(t *testing.T) {
 func TestUnknownFormat(t *testing.T) {
 	if _, err := Get("csv"); err == nil || !strings.Contains(err.Error(), "available: jsonl") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestNumericIDAndObjectResult(t *testing.T) {
+	res := load(t, writeLines(t, `{"id": 7, "input": "q", "output": "r", "tools": [{"name": "t", "result": {"ok": true}}]}`))
+	if len(res.Errors) != 0 || res.Traces[0].ID != "7" || *res.Traces[0].ToolCalls[0].Result != `{"ok":true}` {
+		t.Fatalf("res = %+v %+v", res, res.Traces)
 	}
 }

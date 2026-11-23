@@ -1,534 +1,304 @@
 // Package schema holds the normalized records: Trace (a production agent run), Case
 // (a test) and RunRecord (a scored result), plus JSONL read and write.
 //
-// Every From* function returns a *Error with a readable message on bad input. The JSON
-// written has the same field names and order as the Python implementation.
+// Records are plain structs read with encoding/json; each has a short Validate method
+// for the rules a struct tag cannot express. Field order in the structs is the key order
+// in the files.
 package schema
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-
-	"github.com/smartywak/evalmint/internal/pyc"
 )
 
-// Error is a schema validation error (Python's SchemaError).
+// Error is a schema validation error.
 type Error struct{ Msg string }
 
 func (e *Error) Error() string { return e.Msg }
 
 func errf(format string, a ...any) *Error { return &Error{Msg: fmt.Sprintf(format, a...)} }
 
-func reqStr(d *pyc.Object, key, where string) (string, error) {
-	v, _ := d.Get(key)
-	s, ok := v.(string)
-	if !ok || pyc.Strip(s) == "" {
-		return "", errf("%s: '%s' must be a non-empty string", where, key)
-	}
-	return s, nil
-}
+func blank(s string) bool { return strings.TrimSpace(s) == "" }
 
-func optNum(d *pyc.Object, key, where string) (*float64, error) {
-	v, _ := d.Get(key)
-	if v == nil {
-		return nil, nil
-	}
-	if !pyc.IsNumber(v) {
-		return nil, errf("%s: '%s' must be a number", where, key)
-	}
-	f := pyc.F(v)
-	return &f, nil
-}
-
-func numOrNil(f *float64) any {
-	if f == nil {
-		return nil
-	}
-	return *f
-}
-
-func strOrNil(s *string) any {
-	if s == nil {
-		return nil
-	}
-	return *s
-}
-
-// ToolCall is one tool call inside a trace.
+// ToolCall is one tool call inside a trace or an agent reply.
 type ToolCall struct {
-	Name      string
-	Arguments *pyc.Object
-	Result    *string
-	Error     bool
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+	Result    *string        `json:"result"`
+	Error     bool           `json:"error"`
 }
 
-// ToolCallFrom validates one tool call.
-func ToolCallFrom(v any, where string) (ToolCall, error) {
-	d, ok := v.(*pyc.Object)
-	if !ok {
-		return ToolCall{}, errf("%s: must be an object", where)
+// UnmarshalJSON accepts a result of any JSON type; a non-string result is kept as its
+// JSON text.
+func (t *ToolCall) UnmarshalJSON(b []byte) error {
+	type plain ToolCall
+	var aux struct {
+		plain
+		Result json.RawMessage `json:"result"`
 	}
-	argsV := d.GetOr("arguments", nil)
-	if !pyc.Truthy(argsV) {
-		argsV = pyc.NewObject()
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
 	}
-	args, ok := argsV.(*pyc.Object)
-	if !ok {
-		return ToolCall{}, errf("%s: 'arguments' must be an object", where)
+	*t = ToolCall(aux.plain)
+	t.Result = nil
+	if len(aux.Result) == 0 || string(aux.Result) == "null" {
+		return nil
 	}
-	var result *string
-	if r, _ := d.Get("result"); r != nil {
-		s, ok := r.(string)
-		if !ok {
-			s = pyc.DumpsUnicode(r)
+	var s string
+	if json.Unmarshal(aux.Result, &s) != nil {
+		s = string(aux.Result)
+	}
+	t.Result = &s
+	return nil
+}
+
+func validateCalls(calls []ToolCall, where string) error {
+	for i := range calls {
+		if blank(calls[i].Name) {
+			return errf("%s.tool_calls[%d]: 'name' must be a non-empty string", where, i)
 		}
-		result = &s
+		if calls[i].Arguments == nil {
+			calls[i].Arguments = map[string]any{}
+		}
 	}
-	name, err := reqStr(d, "name", where)
-	if err != nil {
-		return ToolCall{}, err
-	}
-	return ToolCall{Name: name, Arguments: args, Result: result, Error: pyc.Truthy(d.GetOr("error", false))}, nil
-}
-
-// ToObject is dataclasses.asdict(ToolCall).
-func (t ToolCall) ToObject() *pyc.Object {
-	return pyc.NewObject("name", t.Name, "arguments", t.Arguments, "result", strOrNil(t.Result), "error", t.Error)
+	return nil
 }
 
 // Trace is one production agent run.
 type Trace struct {
-	ID           string
-	Input        string
-	Output       string
-	ToolCalls    []ToolCall
-	Messages     []any
-	Model        any
-	Timestamp    any
-	LatencyMs    *float64
-	CostUSD      *float64
-	InputTokens  *float64
-	OutputTokens *float64
-	Metadata     *pyc.Object
-	Source       any
+	ID           string           `json:"id"`
+	Input        string           `json:"input"`
+	Output       string           `json:"output"`
+	ToolCalls    []ToolCall       `json:"tool_calls"`
+	Messages     []map[string]any `json:"messages"`
+	Model        string           `json:"model,omitempty"`
+	Timestamp    string           `json:"timestamp,omitempty"`
+	LatencyMs    *float64         `json:"latency_ms"`
+	CostUSD      *float64         `json:"cost_usd"`
+	InputTokens  *int             `json:"input_tokens"`
+	OutputTokens *int             `json:"output_tokens"`
+	Metadata     map[string]any   `json:"metadata"`
+	Source       string           `json:"source"`
 }
 
-// TraceFrom validates a trace object.
-func TraceFrom(v any, where string) (*Trace, error) {
-	d, ok := v.(*pyc.Object)
-	if !ok {
-		return nil, errf("%s: must be an object", where)
+// Validate checks the required fields and fills in empty lists and maps.
+func (t *Trace) Validate(where string) error {
+	if blank(t.ID) {
+		return errf("%s: 'id' must be a non-empty string", where)
 	}
-	tidV, _ := d.Get("id")
-	if pyc.IsInt(tidV) {
-		tidV, _ = pyc.IntString(tidV)
+	if blank(t.Input) {
+		return errf("%s: 'input' must be a non-empty string", where)
 	}
-	tid, ok := tidV.(string)
-	if !ok || pyc.Strip(tid) == "" {
-		return nil, errf("%s: 'id' must be a non-empty string", where)
+	if t.ToolCalls == nil {
+		t.ToolCalls = []ToolCall{}
 	}
-	output, ok := d.GetOr("output", nil).(string)
-	if !ok {
-		return nil, errf("%s: 'output' must be a string", where)
+	if t.Messages == nil {
+		t.Messages = []map[string]any{}
 	}
-	callsV := d.GetOr("tool_calls", nil)
-	if !pyc.Truthy(callsV) {
-		callsV = []any{}
+	if t.Metadata == nil {
+		t.Metadata = map[string]any{}
 	}
-	calls, ok := callsV.([]any)
-	if !ok {
-		return nil, errf("%s: 'tool_calls' must be a list", where)
-	}
-	metaV := d.GetOr("metadata", nil)
-	if !pyc.Truthy(metaV) {
-		metaV = pyc.NewObject()
-	}
-	meta, ok := metaV.(*pyc.Object)
-	if !ok {
-		return nil, errf("%s: 'metadata' must be an object", where)
-	}
-	t := &Trace{ID: tid, Output: output, Metadata: meta}
-	var err error
-	if t.Input, err = reqStr(d, "input", where); err != nil {
-		return nil, err
-	}
-	t.ToolCalls = []ToolCall{}
-	for i, c := range calls {
-		tc, err := ToolCallFrom(c, fmt.Sprintf("%s.tool_calls[%d]", where, i))
-		if err != nil {
-			return nil, err
-		}
-		t.ToolCalls = append(t.ToolCalls, tc)
-	}
-	msgs := d.GetOr("messages", nil)
-	if !pyc.Truthy(msgs) {
-		msgs = []any{}
-	}
-	if t.Messages, err = pyc.List(msgs); err != nil {
-		return nil, errf("%s: 'messages': %v", where, err)
-	}
-	t.Model = d.GetOr("model", nil)
-	t.Timestamp = d.GetOr("timestamp", nil)
-	for _, f := range []struct {
-		key string
-		dst **float64
-	}{{"latency_ms", &t.LatencyMs}, {"cost_usd", &t.CostUSD}, {"input_tokens", &t.InputTokens}, {"output_tokens", &t.OutputTokens}} {
-		if *f.dst, err = optNum(d, f.key, where); err != nil {
-			return nil, err
-		}
-	}
-	t.Source = d.GetOr("source", nil)
-	if !pyc.Truthy(t.Source) {
+	if t.Source == "" {
 		t.Source = "unknown"
 	}
-	return t, nil
+	return validateCalls(t.ToolCalls, where)
 }
 
-// ToObject is dataclasses.asdict(Trace).
-func (t *Trace) ToObject() *pyc.Object {
-	calls := make([]any, len(t.ToolCalls))
-	for i, c := range t.ToolCalls {
-		calls[i] = c.ToObject()
-	}
-	msgs := t.Messages
-	if msgs == nil {
-		msgs = []any{}
-	}
-	meta := t.Metadata
-	if meta == nil {
-		meta = pyc.NewObject()
-	}
-	return pyc.NewObject(
-		"id", t.ID, "input", t.Input, "output", t.Output, "tool_calls", calls, "messages", msgs,
-		"model", t.Model, "timestamp", t.Timestamp, "latency_ms", numOrNil(t.LatencyMs),
-		"cost_usd", numOrNil(t.CostUSD), "input_tokens", numOrNil(t.InputTokens),
-		"output_tokens", numOrNil(t.OutputTokens), "metadata", meta, "source", t.Source)
-}
+// Check is one check spec: {"type": "contains", "value": "x"}. Parameters depend on the type.
+type Check map[string]any
 
-// ToolCallObjects returns the tool calls as plain objects, the shape checks look at.
-func (t *Trace) ToolCallObjects() []any {
-	out := make([]any, len(t.ToolCalls))
-	for i, c := range t.ToolCalls {
-		out[i] = c.ToObject()
-	}
-	return out
+// Type is the check type, or "" when missing.
+func (c Check) Type() string {
+	s, _ := c["type"].(string)
+	return s
 }
 
 // Case is one test.
 type Case struct {
-	ID              string
-	Input           string
-	Category        string
-	Checks          []*pyc.Object
-	Rubric          any
-	ReferenceOutput any
-	SourceTraceIDs  []any
-	Tags            []any
-	Status          string
-	Label           *string
+	ID              string   `json:"id"`
+	Input           string   `json:"input"`
+	Category        string   `json:"category"`
+	Checks          []Check  `json:"checks"`
+	Rubric          string   `json:"rubric,omitempty"`
+	ReferenceOutput string   `json:"reference_output,omitempty"`
+	SourceTraceIDs  []string `json:"source_trace_ids"`
+	Tags            []string `json:"tags"`
+	Status          string   `json:"status"`
+	Label           string   `json:"label,omitempty"`
 }
 
-// HasRubric is Python's truthiness of case.rubric.
-func (c *Case) HasRubric() bool { return pyc.Truthy(c.Rubric) }
-
-// CaseFrom validates a case object.
-func CaseFrom(v any, where string) (*Case, error) {
-	d, ok := v.(*pyc.Object)
-	if !ok {
-		return nil, errf("%s: must be an object", where)
+// Validate checks the required fields and fills in defaults.
+func (c *Case) Validate(where string) error {
+	if err := c.check(where); err != nil {
+		return err
 	}
-	checksV := d.GetOr("checks", nil)
-	if !pyc.Truthy(checksV) {
-		checksV = []any{}
+	if c.Category == "" {
+		c.Category = "general"
 	}
-	badChecks := errf("%s: 'checks' must be a list of objects with a string 'type'", where)
-	list, ok := checksV.([]any)
-	if !ok {
-		return nil, badChecks
+	if c.Status == "" {
+		c.Status = "draft"
 	}
-	checks := make([]*pyc.Object, 0, len(list))
-	for _, c := range list {
-		o, ok := c.(*pyc.Object)
-		if !ok {
-			return nil, badChecks
-		}
-		if _, ok := o.GetOr("type", nil).(string); !ok {
-			return nil, badChecks
-		}
-		checks = append(checks, o)
+	if c.SourceTraceIDs == nil {
+		c.SourceTraceIDs = []string{}
 	}
-	statusV := d.GetOr("status", "draft")
-	status, _ := statusV.(string)
-	if status != "draft" && status != "approved" {
-		return nil, errf("%s: 'status' must be one of ('draft', 'approved')", where)
+	if c.Tags == nil {
+		c.Tags = []string{}
 	}
-	var label *string
-	if lv := d.GetOr("label", nil); lv != nil {
-		s, _ := lv.(string)
-		if s != "pass" && s != "fail" {
-			return nil, errf("%s: 'label' must be one of ('pass', 'fail') or null", where)
-		}
-		label = &s
-	}
-	rubric := d.GetOr("rubric", nil)
-	if len(checks) == 0 && !pyc.Truthy(rubric) {
-		return nil, errf("%s: a case needs at least one check or a rubric", where)
-	}
-	c := &Case{Checks: checks, Rubric: rubric, Status: status, Label: label}
-	var err error
-	if c.ID, err = reqStr(d, "id", where); err != nil {
-		return nil, err
-	}
-	if c.Input, err = reqStr(d, "input", where); err != nil {
-		return nil, err
-	}
-	c.Category = "general"
-	if cat := d.GetOr("category", nil); pyc.Truthy(cat) {
-		s, ok := cat.(string)
-		if !ok {
-			return nil, errf("%s: 'category' must be a string", where)
-		}
-		c.Category = s
-	}
-	c.ReferenceOutput = d.GetOr("reference_output", nil)
-	for _, f := range []struct {
-		key string
-		dst *[]any
-	}{{"source_trace_ids", &c.SourceTraceIDs}, {"tags", &c.Tags}} {
-		val := d.GetOr(f.key, nil)
-		if !pyc.Truthy(val) {
-			val = []any{}
-		}
-		if *f.dst, err = pyc.List(val); err != nil {
-			return nil, errf("%s: '%s': %v", where, f.key, err)
-		}
-	}
-	return c, nil
+	return nil
 }
 
-// ToObject is dataclasses.asdict(Case).
-func (c *Case) ToObject() *pyc.Object {
-	checks := make([]any, len(c.Checks))
-	for i, ch := range c.Checks {
-		checks[i] = ch
+func (c *Case) check(where string) error {
+	switch {
+	case blank(c.ID):
+		return errf("%s: 'id' must be a non-empty string", where)
+	case blank(c.Input):
+		return errf("%s: 'input' must be a non-empty string", where)
+	case len(c.Checks) == 0 && c.Rubric == "":
+		return errf("%s: a case needs at least one check or a rubric", where)
+	case c.Status != "" && c.Status != "draft" && c.Status != "approved":
+		return errf("%s: 'status' must be draft or approved", where)
+	case c.Label != "" && c.Label != "pass" && c.Label != "fail":
+		return errf("%s: 'label' must be pass, fail or null", where)
 	}
-	return pyc.NewObject(
-		"id", c.ID, "input", c.Input, "category", c.Category, "checks", checks, "rubric", c.Rubric,
-		"reference_output", c.ReferenceOutput, "source_trace_ids", orEmpty(c.SourceTraceIDs),
-		"tags", orEmpty(c.Tags), "status", c.Status, "label", strOrNil(c.Label))
+	for _, ch := range c.Checks {
+		if ch.Type() == "" {
+			return errf("%s: every check needs a string 'type'", where)
+		}
+	}
+	return nil
 }
 
-func orEmpty(a []any) []any {
-	if a == nil {
-		return []any{}
-	}
-	return a
+// HasTag reports whether the case carries tag.
+func (c *Case) HasTag(tag string) bool { return slices.Contains(c.Tags, tag) }
+
+// CheckResult is the outcome of one check.
+type CheckResult struct {
+	Check  string `json:"check"`
+	Passed bool   `json:"passed"`
+	Detail string `json:"detail"`
 }
 
-// RunRecord is one scored result. FailedBy is "error", "checks", "grader" or "" (None).
-// LatencyMs and CostUSD keep the number exactly as the target reported it (an integer
-// stays an integer), so the files match the Python output byte for byte.
+// Verdict is the LLM grader's verdict: "pass", "fail" or "error".
+type Verdict struct {
+	Verdict string  `json:"verdict"`
+	Reason  string  `json:"reason"`
+	CostUSD float64 `json:"cost_usd"`
+	Model   string  `json:"model"`
+}
+
+// RunRecord is one scored result. FailedBy is "error", "checks", "grader" or "".
 type RunRecord struct {
-	CaseID    string
-	Category  string
-	Passed    bool
-	Output    string
-	ToolCalls []any
-	Checks    []*pyc.Object
-	Grader    *pyc.Object
-	LatencyMs any
-	CostUSD   any
-	Error     *string
-	Tags      []any
-	FailedBy  string
-	Skipped   bool
+	CaseID    string        `json:"case_id"`
+	Category  string        `json:"category"`
+	Passed    bool          `json:"passed"`
+	Output    string        `json:"output"`
+	ToolCalls []ToolCall    `json:"tool_calls"`
+	Checks    []CheckResult `json:"checks"`
+	Grader    *Verdict      `json:"grader,omitempty"`
+	LatencyMs *float64      `json:"latency_ms"`
+	CostUSD   *float64      `json:"cost_usd"`
+	Error     string        `json:"error,omitempty"`
+	Tags      []string      `json:"tags"`
+	FailedBy  string        `json:"failed_by,omitempty"`
+	Skipped   bool          `json:"skipped"`
 }
 
-// ToObject is dataclasses.asdict(RunRecord).
-func (r *RunRecord) ToObject() *pyc.Object {
-	checks := make([]any, len(r.Checks))
-	for i, c := range r.Checks {
-		checks[i] = c
-	}
-	var grader any
-	if r.Grader != nil {
-		grader = r.Grader
-	}
-	var failedBy any
-	if r.FailedBy != "" {
-		failedBy = r.FailedBy
-	}
-	return pyc.NewObject(
-		"case_id", r.CaseID, "category", r.Category, "passed", r.Passed, "output", r.Output,
-		"tool_calls", orEmpty(r.ToolCalls), "checks", checks, "grader", grader,
-		"latency_ms", r.LatencyMs, "cost_usd", r.CostUSD, "error", strOrNil(r.Error),
-		"tags", orEmpty(r.Tags), "failed_by", failedBy, "skipped", r.Skipped)
-}
+// HasTag reports whether the record carries tag.
+func (r *RunRecord) HasTag(tag string) bool { return slices.Contains(r.Tags, tag) }
 
-// RunRecordFrom reads a record written by either implementation. Missing keys take
-// their defaults and unknown keys are ignored, as in Python.
-func RunRecordFrom(v any) (*RunRecord, error) {
-	d, ok := v.(*pyc.Object)
-	if !ok {
-		return nil, errf("run record must be an object, got %s", pyc.TypeName(v))
-	}
-	r := &RunRecord{ToolCalls: []any{}, Checks: []*pyc.Object{}, Tags: []any{}}
-	bad := func(k string) error { return errf("run record: '%s' has an unexpected type", k) }
-	for _, k := range d.Keys() {
-		val, _ := d.Get(k)
-		var ok bool
-		switch k {
-		case "case_id":
-			r.CaseID, ok = val.(string)
-		case "category":
-			r.Category, ok = val.(string)
-		case "passed":
-			r.Passed, ok = val.(bool)
-		case "output":
-			r.Output, ok = val.(string)
-		case "tool_calls":
-			r.ToolCalls, ok = val.([]any)
-		case "checks":
-			var list []any
-			if list, ok = val.([]any); ok {
-				r.Checks = make([]*pyc.Object, 0, len(list))
-				for _, c := range list {
-					o, isObj := c.(*pyc.Object)
-					if !isObj {
-						return nil, bad(k)
-					}
-					r.Checks = append(r.Checks, o)
-				}
-			}
-		case "grader":
-			r.Grader, ok = val.(*pyc.Object)
-			ok = ok || val == nil
-		case "latency_ms":
-			r.LatencyMs, ok = val, val == nil || pyc.IsNumber(val)
-		case "cost_usd":
-			r.CostUSD, ok = val, val == nil || pyc.IsNumber(val)
-		case "error":
-			if val == nil {
-				r.Error, ok = nil, true
-			} else {
-				var s string
-				s, ok = val.(string)
-				r.Error = &s
-			}
-		case "tags":
-			r.Tags, ok = val.([]any)
-		case "failed_by":
-			if val == nil {
-				r.FailedBy, ok = "", true
-			} else {
-				r.FailedBy, ok = val.(string)
-			}
-		case "skipped":
-			r.Skipped, ok = val.(bool)
-		default:
-			ok = true
-		}
-		if !ok {
-			return nil, bad(k)
-		}
-	}
-	return r, nil
-}
-
-// HasTag reports whether tag is in the record's tags (Python's `tag in r.tags`).
-func HasTag(tags []any, tag any) bool {
-	for _, t := range tags {
-		if pyc.Equal(t, tag) {
-			return true
-		}
-	}
-	return false
-}
-
-// Line is one parsed JSONL line with its 1-based line number.
-type Line struct {
-	N   int
-	Val any
-}
-
-// ReadJSONL parses every non-blank line. Bad JSON is a *Error naming the line.
-func ReadJSONL(path string) ([]Line, error) {
-	text, err := pyc.ReadText(path)
+// ReadLines reads a text file and calls fn for every non-blank line with its 1-based
+// number. Lines are split on "\n" only.
+func ReadLines(path string, fn func(n int, line []byte) error) error {
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var out []Line
-	for i, line := range pyc.Lines(text) {
-		if pyc.Strip(line) == "" {
+	for i, line := range bytes.Split(b, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		v, err := pyc.Loads(line)
-		if err != nil {
-			return nil, errf("%s:%d: invalid JSON (%s)", path, i+1, err.(*pyc.JSONError).Msg)
+		if err := fn(i+1, line); err != nil {
+			return err
 		}
-		out = append(out, Line{N: i + 1, Val: v})
 	}
-	return out, nil
+	return nil
 }
 
-// Row is anything WriteJSONL can write.
-type Row interface{ ToObject() *pyc.Object }
+// Marshal is json.Marshal without HTML escaping, so "<id>" stays readable.
+func Marshal(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
 
-// WriteJSONL writes one JSON object per line (Python json.dumps, ensure_ascii=False),
-// creating the parent directory.
-func WriteJSONL[T Row](path string, rows []T) (int, error) {
-	if err := pyc.MkdirAll(filepath.Dir(path)); err != nil {
+// WriteJSONL writes one JSON object per line, creating the parent directory.
+func WriteJSONL[T any](path string, rows []T) (int, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return 0, err
 	}
-	var b strings.Builder
+	var b bytes.Buffer
 	for _, r := range rows {
-		b.WriteString(pyc.DumpsUnicode(r.ToObject()))
+		line, err := Marshal(r)
+		if err != nil {
+			return 0, err
+		}
+		b.Write(line)
 		b.WriteByte('\n')
 	}
-	if err := pyc.WriteText(path, b.String()); err != nil {
-		return 0, err
+	return len(rows), os.WriteFile(path, b.Bytes(), 0o644)
+}
+
+// Validator is a record with a Validate method.
+type Validator[T any] interface {
+	*T
+	Validate(where string) error
+}
+
+// Parse decodes one JSON record and validates it. where prefixes error messages.
+func Parse[T any, P Validator[T]](data []byte, where string) (*T, error) {
+	row := new(T)
+	if err := json.Unmarshal(data, row); err != nil {
+		return nil, errf("%s: invalid JSON (%v)", where, err)
 	}
-	return len(rows), nil
+	return row, P(row).Validate(where)
+}
+
+// load reads a JSONL file of T, validating each row.
+func load[T any, P Validator[T]](path string) ([]*T, error) {
+	var out []*T
+	err := ReadLines(path, func(n int, line []byte) error {
+		row, err := Parse[T, P](line, fmt.Sprintf("%s:%d", path, n))
+		out = append(out, row)
+		return err
+	})
+	return out, err
 }
 
 // LoadTraces reads a normalized traces.jsonl.
-func LoadTraces(path string) ([]*Trace, error) {
-	lines, err := ReadJSONL(path)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*Trace, 0, len(lines))
-	for _, l := range lines {
-		t, err := TraceFrom(l.Val, fmt.Sprintf("%s:%d", path, l.N))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, nil
-}
+func LoadTraces(path string) ([]*Trace, error) { return load[Trace](path) }
 
 // LoadCases reads cases.jsonl and rejects duplicate ids.
 func LoadCases(path string) ([]*Case, error) {
-	lines, err := ReadJSONL(path)
+	cases, err := load[Case](path)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*Case, 0, len(lines))
-	for _, l := range lines {
-		c, err := CaseFrom(l.Val, fmt.Sprintf("%s:%d", path, l.N))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
 	seen := map[string]bool{}
-	for _, c := range out {
+	for _, c := range cases {
 		if seen[c.ID] {
 			return nil, errf("%s: duplicate case id '%s'", path, c.ID)
 		}
 		seen[c.ID] = true
 	}
-	return out, nil
+	return cases, nil
 }

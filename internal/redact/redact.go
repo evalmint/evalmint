@@ -1,17 +1,17 @@
 // Package redact is the PII redaction hook. It is applied to every prompt before a model
 // call (see llm.RedactingClient) and optionally to traces at import time.
 //
-// The default redactor is regex-based and deliberately conservative. The Python version
-// also accepts a custom callable from evalmint.toml ("package.module:function"); that
-// hook names Python code, so the Go port reports it as unsupported.
+// The default redactor is regex-based and deliberately conservative. A custom hook in
+// evalmint.toml ([redact] hook) is reported as unsupported for now.
 package redact
 
 import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
@@ -49,69 +49,34 @@ func cardRepl(m string) string {
 	return m
 }
 
-func isPhoneClass(r rune) bool {
-	return pyc.IsDecimal(r) || r == ' ' || r == '(' || r == ')' || r == '.' || r == '-'
-}
+// phoneRE is a phone number followed by a non-word character or the end. RE2 has no
+// lookbehind, so phone checks the character before by hand.
+var phoneRE = regexp.MustCompile(`(\+?[0-9][0-9 ().-]{7,}[0-9])(?:[^\pL\pN_]|$)`)
 
-// phone reproduces the Python pattern (?<![\w])\+?\d[\d ().-]{7,}\d(?![\w]), which RE2
-// cannot express, with the same backtracking choices, and replaces matches holding at
-// least 9 digits with [PHONE].
+func isWord(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r) }
+
+// phone replaces phone numbers with at least 9 digits, not glued to a word, with [PHONE].
 func phone(text string) string {
-	r := []rune(text)
-	n := len(r)
 	var b strings.Builder
 	last := 0
-	for i := 0; i < n; {
-		end := matchPhone(r, i)
-		if end < 0 {
-			i++
+	for pos := 0; pos < len(text); {
+		m := phoneRE.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			break
+		}
+		start, end := pos+m[2], pos+m[3]
+		prev, _ := utf8.DecodeLastRuneInString(text[:start])
+		if start > 0 && isWord(prev) {
+			pos = start + 1
 			continue
 		}
-		b.WriteString(string(r[last:i]))
-		m := string(r[i:end])
-		digits := 0
-		for _, c := range m {
-			if pyc.IsDecimal(c) {
-				digits++
-			}
+		if len(nonDigit.ReplaceAllString(text[start:end], "")) >= 9 {
+			b.WriteString(text[last:start] + "[PHONE]")
+			last = end
 		}
-		if digits >= 9 {
-			b.WriteString("[PHONE]")
-		} else {
-			b.WriteString(m)
-		}
-		last, i = end, end
+		pos = end
 	}
-	b.WriteString(string(r[last:]))
-	return b.String()
-}
-
-func matchPhone(r []rune, i int) int {
-	n := len(r)
-	if i > 0 && pyc.IsWord(r[i-1]) {
-		return -1
-	}
-	starts := []int{i}
-	if i < n && r[i] == '+' {
-		starts = []int{i + 1, i} // with the plus first, then without (which then fails on \d)
-	}
-	for _, j := range starts {
-		if j >= n || !pyc.IsDecimal(r[j]) {
-			continue
-		}
-		k := j + 1
-		run := 0
-		for k+run < n && isPhoneClass(r[k+run]) {
-			run++
-		}
-		for l := run; l >= 7; l-- {
-			e := k + l
-			if e < n && pyc.IsDecimal(r[e]) && (e+1 == n || !pyc.IsWord(r[e+1])) {
-				return e + 1
-			}
-		}
-	}
-	return -1
+	return b.String() + text[last:]
 }
 
 // Default is the default redactor: emails, IBANs, Luhn-valid card numbers and phone numbers.
@@ -132,9 +97,9 @@ func LoadHook(spec string) (Redactor, error) {
 	}
 	mod, fn, _ := strings.Cut(spec, ":")
 	if fn == "" {
-		return nil, fmt.Errorf("redact hook must look like 'package.module:function', got %s", pyc.StrRepr(spec))
+		return nil, fmt.Errorf("redact hook must look like 'package.module:function', got %q", spec)
 	}
-	return nil, fmt.Errorf("redact hook %s names a Python function (%s.%s); custom hooks are not supported by the Go port yet", pyc.StrRepr(spec), mod, fn)
+	return nil, fmt.Errorf("redact hook %q names a function (%s.%s); custom hooks are not supported yet", spec, mod, fn)
 }
 
 // Trace redacts every text field of t in place and returns it.
@@ -150,25 +115,15 @@ func Trace(t *schema.Trace, r Redactor) *schema.Trace {
 			s := r(*c.Result)
 			c.Result = &s
 		}
-		args := pyc.NewObject()
-		for _, k := range c.Arguments.Keys() {
-			v, _ := c.Arguments.Get(k)
+		for k, v := range c.Arguments {
 			if s, ok := v.(string); ok {
-				v = r(s)
+				c.Arguments[k] = r(s)
 			}
-			args.Set(k, v)
 		}
-		c.Arguments = args
 	}
-	for i, m := range t.Messages {
-		o, ok := m.(*pyc.Object)
-		if !ok {
-			continue
-		}
-		if s, ok := o.GetOr("content", nil).(string); ok {
-			cp := o.Copy()
-			cp.Set("content", r(s))
-			t.Messages[i] = cp
+	for _, m := range t.Messages {
+		if s, ok := m["content"].(string); ok {
+			m["content"] = r(s)
 		}
 	}
 	return t

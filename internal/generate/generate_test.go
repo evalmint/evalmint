@@ -1,26 +1,23 @@
 package generate
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/smartywak/evalmint/internal/llm"
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
-// These tests port the generation part of tests/test_llm_parts.py.
-
 func tr(t *testing.T, i int, input, output string, tools ...string) *schema.Trace {
 	t.Helper()
-	calls := []any{}
+	tc := &schema.Trace{ID: fmt.Sprintf("t%d", i), Input: input, Output: output, Metadata: map[string]any{"failure": false}}
 	for _, n := range tools {
-		calls = append(calls, pyc.NewObject("name", n, "arguments", pyc.NewObject()))
+		tc.ToolCalls = append(tc.ToolCalls, schema.ToolCall{Name: n})
 	}
-	tc, err := schema.TraceFrom(pyc.NewObject("id", fmt.Sprintf("t%d", i), "input", input, "output", output,
-		"metadata", pyc.NewObject("failure", false), "tool_calls", calls), "trace")
-	if err != nil {
+	if err := tc.Validate("trace"); err != nil {
 		t.Fatal(err)
 	}
 	return tc
@@ -35,11 +32,11 @@ func traces(t *testing.T) []*schema.Trace {
 	}
 }
 
-func objs(t *testing.T, js string) []*pyc.Object {
+func objs(t *testing.T, js string) []map[string]any {
 	t.Helper()
-	var out []*pyc.Object
-	for _, v := range pyc.MustLoads(js).([]any) {
-		out = append(out, v.(*pyc.Object))
+	var out []map[string]any
+	if err := json.Unmarshal([]byte(js), &out); err != nil {
+		t.Fatal(err)
 	}
 	return out
 }
@@ -60,7 +57,7 @@ func TestStratifiedSampleCoversRarePaths(t *testing.T) {
 }
 
 func TestProposeHandlesBadBatches(t *testing.T) {
-	fake := llm.NewFake(pyc.MustObject(`{"cases": [{"input": "x", "checks": [{"type": "contains", "value": "a"}]}]}`), "not json")
+	fake := llm.NewFake(`{"cases": [{"input": "x", "checks": [{"type": "contains", "value": "a"}]}]}`, "not json")
 	proposals, errs, err := Propose(traces(t), fake, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +65,7 @@ func TestProposeHandlesBadBatches(t *testing.T) {
 	if len(proposals) != 1 || len(errs) != 1 || !strings.Contains(errs[0], "unusable") {
 		t.Fatalf("proposals %d errors %v", len(proposals), errs)
 	}
-	if req, _ := fake.Calls[0].Schema.Get("required"); !pyc.Equal(req, []any{"cases"}) {
+	if req := fake.Calls[0].Schema["required"]; !reflect.DeepEqual(req, []any{"cases"}) {
 		t.Errorf("schema required = %v", req)
 	}
 }
@@ -96,16 +93,11 @@ func TestValidateRejectsUnknownChecksAndSelfFailures(t *testing.T) {
 
 func mkCase(t *testing.T, id, input, category string, nChecks int) *schema.Case {
 	t.Helper()
-	checks := []any{}
+	c := &schema.Case{ID: id, Input: input, Category: category}
 	for i := 0; i < nChecks; i++ {
-		checks = append(checks, pyc.NewObject("type", "contains", "value", "a"))
+		c.Checks = append(c.Checks, schema.Check{"type": "contains", "value": "a"})
 	}
-	d := pyc.NewObject("id", id, "input", input, "checks", checks)
-	if category != "" {
-		d.Set("category", category)
-	}
-	c, err := schema.CaseFrom(d, "case")
-	if err != nil {
+	if err := c.Validate("case"); err != nil {
 		t.Fatal(err)
 	}
 	return c
@@ -146,11 +138,11 @@ func TestDedupTargetTakesOnePerClusterFirst(t *testing.T) {
 }
 
 func TestGenerateCasesEndToEndWithFake(t *testing.T) {
-	fake := llm.NewFake(pyc.MustObject(`{"cases": [
+	fake := llm.NewFake(`{"cases": [
 		{"input": "Where is booking BK-1001?", "category": "lookup", "source_trace_ids": ["t1"],
 		 "checks": [{"type": "tool_called", "name": "lookup_booking"}]},
 		{"input": "Tell me a joke", "category": "out_of_scope", "source_trace_ids": ["t4"],
-		 "checks": [{"type": "tool_not_called", "name": "create_refund"}], "rubric": "Politely declines."}]}`))
+		 "checks": [{"type": "tool_not_called", "name": "create_refund"}], "rubric": "Politely declines."}]}`)
 	o := DefaultOptions
 	o.BatchSize = 10
 	cases, errs, err := Cases(traces(t), llm.NewRedacting(fake), o)

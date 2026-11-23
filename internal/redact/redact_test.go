@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
@@ -38,7 +37,7 @@ func TestNonLuhnLongNumberIsNotACard(t *testing.T) {
 }
 
 func TestRedactTraceCoversAllTextFields(t *testing.T) {
-	tr, err := schema.TraceFrom(pyc.MustObject(`{
+	tr, err := schema.Parse[schema.Trace]([]byte(`{
 		"id": "t", "input": "I am a@b.io", "output": "Sent to a@b.io",
 		"messages": [{"role": "user", "content": "a@b.io"}],
 		"tool_calls": [{"name": "email", "arguments": {"to": "a@b.io", "n": 1}, "result": "ok a@b.io"}]}`), "trace")
@@ -46,22 +45,22 @@ func TestRedactTraceCoversAllTextFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	Trace(tr, Default)
-	if s := pyc.DumpsUnicode(tr.ToObject()); strings.Contains(s, "a@b.io") {
+	if b, _ := schema.Marshal(tr); strings.Contains(string(b), "a@b.io") {
+		s := string(b)
 		t.Errorf("email left in %s", s)
 	}
-	if n, _ := tr.ToolCalls[0].Arguments.Get("n"); !pyc.Equal(n, 1) {
+	if n := tr.ToolCalls[0].Arguments["n"]; n != 1.0 {
 		t.Errorf("n = %v", n)
 	}
 }
 
-// The Python test also loads "builtins:str" as a custom hook. Hooks name Python code, so
-// the Go port rejects them with a clear error instead.
+// Custom hooks are not supported yet; they are rejected with a clear error.
 func TestLoadHookDefaultAndCustom(t *testing.T) {
 	r, err := LoadHook("")
 	if err != nil || r("a@b.io") != "[EMAIL]" {
 		t.Fatalf("default hook: %v", err)
 	}
-	if _, err := LoadHook("builtins:str"); err == nil || !strings.Contains(err.Error(), "not supported by the Go port") {
+	if _, err := LoadHook("builtins:str"); err == nil || !strings.Contains(err.Error(), "not supported yet") {
 		t.Errorf("custom hook err = %v", err)
 	}
 	if _, err := LoadHook("nocolon"); err == nil || !strings.Contains(err.Error(), "package.module:function") {

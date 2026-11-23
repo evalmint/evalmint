@@ -8,10 +8,11 @@
 package llm
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
-	"github.com/smartywak/evalmint/internal/pyc"
 	"github.com/smartywak/evalmint/internal/redact"
 )
 
@@ -23,13 +24,20 @@ type Response struct {
 	CostUSD      float64
 }
 
-// JSON parses the reply text (Python's LLMResponse.json()).
-func (r Response) JSON() (any, error) { return pyc.Loads(r.Text) }
+// JSON parses the reply text.
+func (r Response) JSON() (any, error) {
+	var v any
+	err := json.Unmarshal([]byte(r.Text), &v)
+	return v, err
+}
+
+// Schema is a JSON schema sent with a completion request.
+type Schema = map[string]any
 
 // Client is anything that completes a prompt. schema may be nil.
 type Client interface {
 	Model() string
-	Complete(system, prompt string, schema *pyc.Object) (Response, error)
+	Complete(system, prompt string, schema Schema) (Response, error)
 }
 
 // BudgetExceeded is returned when the spend cap is reached.
@@ -41,7 +49,7 @@ func (e *BudgetExceeded) Error() string { return e.Msg }
 type Call struct {
 	System string
 	Prompt string
-	Schema *pyc.Object
+	Schema Schema
 }
 
 // Fake replies with scripted answers in order (strings as is, anything else
@@ -65,7 +73,7 @@ func (f *Fake) Model() string {
 }
 
 // Complete returns the next scripted reply.
-func (f *Fake) Complete(system, prompt string, schema *pyc.Object) (Response, error) {
+func (f *Fake) Complete(system, prompt string, schema Schema) (Response, error) {
 	f.Calls = append(f.Calls, Call{system, prompt, schema})
 	if len(f.Replies) == 0 {
 		return Response{}, errors.New("FakeLLM has no scripted reply left")
@@ -74,9 +82,14 @@ func (f *Fake) Complete(system, prompt string, schema *pyc.Object) (Response, er
 	f.Replies = f.Replies[1:]
 	text, ok := r.(string)
 	if !ok {
-		text = pyc.DumpsDefault(r)
+		b, err := json.Marshal(r)
+		if err != nil {
+			return Response{}, err
+		}
+		text = string(b)
 	}
-	return Response{Text: text, InputTokens: pyc.Len(prompt) / 4, OutputTokens: pyc.Len(text) / 4, CostUSD: f.CostPerCall}, nil
+	return Response{Text: text, InputTokens: utf8.RuneCountInString(prompt) / 4,
+		OutputTokens: utf8.RuneCountInString(text) / 4, CostUSD: f.CostPerCall}, nil
 }
 
 // RedactingClient wraps any client: it redacts system and prompt text, and stops at a
@@ -97,10 +110,9 @@ func NewRedacting(inner Client) *RedactingClient {
 func (c *RedactingClient) Model() string { return c.Inner.Model() }
 
 // Complete redacts and forwards one call.
-func (c *RedactingClient) Complete(system, prompt string, schema *pyc.Object) (Response, error) {
+func (c *RedactingClient) Complete(system, prompt string, schema Schema) (Response, error) {
 	if c.SpentUSD >= c.MaxUSD {
-		return Response{}, &BudgetExceeded{fmt.Sprintf("spend cap $%s reached ($%s spent)",
-			pyc.FmtF(c.MaxUSD, 2, false), pyc.FmtF(c.SpentUSD, 4, false))}
+		return Response{}, &BudgetExceeded{fmt.Sprintf("spend cap $%.2f reached ($%.4f spent)", c.MaxUSD, c.SpentUSD)}
 	}
 	r := c.Redactor
 	if r == nil {
