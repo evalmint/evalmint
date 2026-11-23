@@ -304,3 +304,30 @@ func TestZeroTimeoutIsAnError(t *testing.T) {
 		t.Errorf("timeout_s = 0: exit %d stderr %q", code, errs)
 	}
 }
+
+func TestToolsReplayByDefaultAndLiveOnRequest(t *testing.T) {
+	d := runs(t)
+	pr := summary(t, filepath.Join(d, "pr"))
+	if pr["tools"] != "replay" || pr["off_trace"] != 4.0 {
+		t.Errorf("v2 default run: tools %v off_trace %v", pr["tools"], pr["off_trace"])
+	}
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	if md, _ := gateOut(d); !strings.Contains(md, "4 off-trace case(s)") {
+		t.Errorf("gate.md does not report off-trace cases:\n%s", md)
+	}
+	out := filepath.Join(t.TempDir(), "live")
+	t.Setenv("AGENT_VERSION", "v2")
+	mustCLI(t, 0, "run", "--cases", filepath.Join(ex, "cases.jsonl"), "--command", agent(t), "--out", out, "--tools", "live")
+	if s := summary(t, out); s["tools"] != "live" || s["off_trace"] != 0.0 {
+		t.Errorf("--tools live: tools %v off_trace %v", s["tools"], s["off_trace"])
+	}
+	code, _, errs := cli("run", "--cases", "c", "--out", "o", "--command", "x", "--tools", "fake")
+	if code != 2 || !strings.Contains(errs, "--tools must be replay or live") {
+		t.Errorf("bad --tools: exit %d %q", code, errs)
+	}
+}
+
+func gateOut(d string) (string, int) {
+	code, out, _ := cli("gate", "--baseline", filepath.Join(d, "main"), "--candidate", filepath.Join(d, "pr"), "--config", cfg)
+	return out, code
+}

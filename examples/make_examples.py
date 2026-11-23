@@ -5,7 +5,8 @@
 Writes:
 - examples/traces.jsonl  60 synthetic production traces (the v1 agent plus 3 hand-made bad runs)
 - examples/cases.jsonl   27 reviewed cases, a stand-in for what `evalmint generate` plus human
-                         review will produce in week 2. Every case points back to its trace.
+                         review will produce. Every case points back to its trace and carries
+                         that trace's tool calls as tool_fixtures.
 
 All names, emails and phone numbers are invented. No real customer or company data.
 """
@@ -136,7 +137,10 @@ def main() -> int:
             checks, rubric, tags = checks_for(cat, info, r)
             cases.append({"id": f"{cat.replace('_', '-')}-{taken[cat]:03d}", "input": text, "category": cat,
                           "checks": checks, "rubric": rubric, "reference_output": r["output"],
-                          "source_trace_ids": [tid], "tags": tags, "status": "approved", "label": None})
+                          "source_trace_ids": [tid],
+                          "tool_fixtures": [{"name": c["name"], "args": c["arguments"], "result": c["result"]}
+                                            for c in r["tool_calls"]],
+                          "tags": tags, "status": "approved", "label": None})
     for j, bad in enumerate(BAD_RUNS, len(traces) + 1):
         t += timedelta(minutes=rng.randint(3, 90))
         traces.append({"id": f"tr-{j:04d}", "timestamp": t.isoformat(), "model": "toy-large",
