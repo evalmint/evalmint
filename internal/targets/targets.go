@@ -3,9 +3,15 @@
 //   - Replay scores outputs already recorded in traces (nightly checks on production
 //     traffic, or scoring the production baseline itself).
 //   - Command runs the team's own agent through sh -c: one JSON object on stdin
-//     ({"case_id", "input"}), one JSON object on stdout ({"output", "tool_calls",
-//     optional "latency_ms", "cost_usd"}). Language-agnostic, and it exercises the real
-//     agent code.
+//     ({"case_id", "input"}, plus "tool_fixtures" in replay mode), one JSON object on
+//     stdout ({"output", "tool_calls", optional "latency_ms", "cost_usd"}).
+//     Language-agnostic, and it exercises the real agent code.
+//
+// Tool modes for Command: in Replay mode evalmint sets EVALMINT_TOOLS=replay and sends
+// the case's recorded tool calls as tool_fixtures. The agent answers each tool call from
+// the fixture with the same name and exactly the same arguments, and never runs a real
+// tool; a call with no fixture gets an error result and makes the case off-trace. In
+// Live mode (EVALMINT_TOOLS=live) the agent runs its real tools.
 //   - Model adapters for the switch comparison arrive later behind the same interface.
 package targets
 
@@ -24,11 +30,22 @@ import (
 	"github.com/smartywak/evalmint/internal/schema"
 )
 
-// Result is a target's answer for one case. Error is empty on success.
+// Result is a target's answer for one case. Error is empty on success. OffTrace is set
+// in replay mode when the agent made a tool call with no matching fixture.
 type Result struct {
-	Obs   checks.Observation
-	Error string
+	Obs      checks.Observation
+	Error    string
+	OffTrace bool
 }
+
+// ToolMode says whether a command agent replays tool fixtures or runs real tools.
+type ToolMode string
+
+// The tool modes.
+const (
+	ToolsReplay ToolMode = "replay"
+	ToolsLive   ToolMode = "live"
+)
 
 // Target produces an observation for a case.
 type Target interface {
@@ -113,19 +130,43 @@ func (r *Replay) Run(c *schema.Case) Result {
 type Command struct {
 	Command string
 	Timeout time.Duration
+	Tools   ToolMode
 	Env     []string
 }
 
-// NewCommand returns a command target. extraEnv is added to the current environment.
-func NewCommand(command string, timeout time.Duration, extraEnv map[string]string) (*Command, error) {
+// NewCommand returns a command target. EVALMINT_TOOLS and extraEnv are added to the
+// current environment.
+func NewCommand(command string, timeout time.Duration, tools ToolMode, extraEnv map[string]string) (*Command, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("empty command")
 	}
-	env := os.Environ()
+	if tools != ToolsReplay && tools != ToolsLive {
+		return nil, fmt.Errorf("tool mode must be replay or live, got %q", tools)
+	}
+	env := append(os.Environ(), "EVALMINT_TOOLS="+string(tools))
 	for k, v := range extraEnv {
 		env = append(env, k+"="+v)
 	}
-	return &Command{Command: command, Timeout: timeout, Env: env}, nil
+	return &Command{Command: command, Timeout: timeout, Tools: tools, Env: env}, nil
+}
+
+// payload is what the agent reads on stdin.
+type payload struct {
+	CaseID       string                `json:"case_id"`
+	Input        string                `json:"input"`
+	ToolFixtures *[]schema.ToolFixture `json:"tool_fixtures,omitempty"`
+}
+
+func (c *Command) payload(cs *schema.Case) ([]byte, error) {
+	p := payload{CaseID: cs.ID, Input: cs.Input}
+	if c.Tools == ToolsReplay {
+		fixtures := cs.ToolFixtures
+		if fixtures == nil {
+			fixtures = []schema.ToolFixture{}
+		}
+		p.ToolFixtures = &fixtures
+	}
+	return schema.Marshal(p)
 }
 
 // Name is "command".
@@ -133,7 +174,7 @@ func (c *Command) Name() string { return "command" }
 
 // Run sends the case on stdin and parses the reply on stdout.
 func (c *Command) Run(cs *schema.Case) Result {
-	payload, err := json.Marshal(map[string]any{"case_id": cs.ID, "input": cs.Input})
+	payload, err := c.payload(cs)
 	if err != nil {
 		return failed(err.Error())
 	}
@@ -158,7 +199,7 @@ func (c *Command) Run(cs *schema.Case) Result {
 	if err != nil {
 		return failed("agent printed invalid JSON: " + err.Error())
 	}
-	return Result{Obs: obs}
+	return Result{Obs: obs, OffTrace: c.Tools == ToolsReplay && schema.OffTrace(cs.ToolFixtures, obs.ToolCalls)}
 }
 
 func tail(s string, n int) string {

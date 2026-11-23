@@ -153,3 +153,18 @@ func TestGenerateCasesEndToEndWithFake(t *testing.T) {
 		t.Fatalf("cases = %v errors = %v", cases, errs)
 	}
 }
+
+func TestValidatedCasesCarrySourceFixtures(t *testing.T) {
+	trs := traces(t)
+	res := "{\"booking_id\": \"BK-3003\"}"
+	trs[2].ToolCalls[0].Arguments, trs[2].ToolCalls[0].Result = map[string]any{"booking_id": "BK-3003"}, &res
+	cases, rejected := ValidateProposals(objs(t, `[{"input": "Refund BK-3003 please", "source_trace_ids": ["t3"],
+		"checks": [{"type": "tool_called", "name": "create_refund"}]}]`), trs)
+	if len(cases) != 1 || len(rejected) != 0 {
+		t.Fatalf("cases %v rejected %v", cases, rejected)
+	}
+	fx := cases[0].ToolFixtures
+	if len(fx) != 2 || fx[0].Name != "lookup_booking" || fx[0].Args["booking_id"] != "BK-3003" || *fx[0].Result != res {
+		t.Errorf("fixtures = %+v", fx)
+	}
+}

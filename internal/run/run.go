@@ -34,7 +34,7 @@ func Case(c *schema.Case, target targets.Target, grader Grader) (*schema.RunReco
 	rec := &schema.RunRecord{
 		CaseID: c.ID, Category: c.Category, Output: res.Obs.Output, ToolCalls: res.Obs.ToolCalls,
 		Checks: []schema.CheckResult{}, LatencyMs: res.Obs.LatencyMs, CostUSD: res.Obs.CostUSD,
-		Tags: slices.Clone(c.Tags),
+		Tags: slices.Clone(c.Tags), OffTrace: res.OffTrace,
 	}
 	if res.Error != "" {
 		rec.Error, rec.FailedBy = res.Error, "error"
@@ -137,6 +137,7 @@ type Meta struct {
 	CasesFile       string `json:"cases_file,omitempty"`
 	GitSHA          string `json:"git_sha,omitempty"`
 	EvalmintVersion string `json:"evalmint_version,omitempty"`
+	Tools           string `json:"tools,omitempty"`
 }
 
 // Latency is the latency part of a summary.
@@ -164,6 +165,7 @@ type Summary struct {
 	FailedBy   map[string]int     `json:"failed_by"`
 	Latency    Latency            `json:"latency_ms"`
 	Cost       Cost               `json:"cost_usd"`
+	OffTrace   int                `json:"off_trace"`
 }
 
 // CategoryNames returns the categories sorted.
@@ -195,6 +197,9 @@ func Summarize(records []*schema.RunRecord) *Summary {
 	s := &Summary{Categories: map[string]CatStat{}, FailedBy: map[string]int{}}
 	var lat []float64
 	for _, r := range records {
+		if r.OffTrace {
+			s.OffTrace++
+		}
 		if r.Skipped {
 			continue
 		}

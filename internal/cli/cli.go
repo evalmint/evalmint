@@ -190,9 +190,9 @@ func reportSkipped(errs []string, stderr io.Writer) {
 }
 
 type runOpts struct {
-	cases, command, traces, out, name, config string
-	timeout                                   float64
-	timeoutSet, onlyApproved                  bool
+	cases, command, traces, out, name, config, tools string
+	timeout                                          float64
+	timeoutSet, onlyApproved                         bool
 }
 
 func parseRun(args []string, stderr io.Writer) (*runOpts, error) {
@@ -206,6 +206,7 @@ func parseRun(args []string, stderr io.Writer) (*runOpts, error) {
 	fs.StringVar(&o.config, "config", "", "evalmint.toml")
 	fs.Float64Var(&o.timeout, "timeout", 0, "seconds per case, greater than 0 (default: [run] timeout_s, or 60)")
 	fs.BoolVar(&o.onlyApproved, "only-approved", false, "run only cases with status approved")
+	fs.StringVar(&o.tools, "tools", "", "replay: agents answer tool calls from the cases' tool_fixtures; live: agents run real tools\n(default: replay when any case has fixtures, else live)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return nil, err
@@ -218,6 +219,8 @@ func parseRun(args []string, stderr io.Writer) (*runOpts, error) {
 		return nil, usageErr(fs, "--cases and --out are required")
 	case (o.command == "") == (o.traces == ""):
 		return nil, usageErr(fs, "give exactly one of --command and --traces")
+	case o.tools != "" && o.tools != "replay" && o.tools != "live":
+		return nil, usageErr(fs, "--tools must be replay or live, got %q", o.tools)
 	}
 	return o, nil
 }
@@ -236,17 +239,31 @@ func timeout(o *runOpts, cfg *config.Config) (time.Duration, error) {
 	return time.Duration(t * float64(time.Second)), nil
 }
 
-func makeTarget(o *runOpts, cfg *config.Config) (targets.Target, string, error) {
+// toolMode is --tools, or replay when any case has tool fixtures, else live.
+func toolMode(o *runOpts, cases []*schema.Case) targets.ToolMode {
+	if o.tools != "" {
+		return targets.ToolMode(o.tools)
+	}
+	for _, c := range cases {
+		if len(c.ToolFixtures) > 0 {
+			return targets.ToolsReplay
+		}
+	}
+	return targets.ToolsLive
+}
+
+func makeTarget(o *runOpts, cfg *config.Config, cases []*schema.Case, meta *run.Meta) (targets.Target, error) {
 	if o.traces != "" {
 		traces, err := schema.LoadTraces(o.traces)
-		return targets.NewReplay(traces), "replay:" + o.traces, err
+		meta.Target = "replay:" + o.traces
+		return targets.NewReplay(traces), err
 	}
 	t, err := timeout(o, cfg)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	cmd, err := targets.NewCommand(o.command, t, nil)
-	return cmd, "command:" + o.command, err
+	meta.Target, meta.Tools = "command:"+o.command, string(toolMode(o, cases))
+	return targets.NewCommand(o.command, t, targets.ToolMode(meta.Tools), nil)
 }
 
 func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
@@ -262,7 +279,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	target, desc, err := makeTarget(o, cfg)
+	meta := run.Meta{CasesFile: o.cases, EvalmintVersion: Version}
+	target, err := makeTarget(o, cfg, cases, &meta)
 	if err != nil {
 		return 0, err
 	}
@@ -274,10 +292,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
 		fmt.Fprintln(stderr, "error: no cases selected (are any cases approved?)")
 		return 2, nil
 	}
-	if o.name == "" {
-		o.name = filepath.Base(o.out)
+	meta.Name, meta.GitSHA = o.name, run.GitSHA()
+	if meta.Name == "" {
+		meta.Name = filepath.Base(o.out)
 	}
-	meta := run.Meta{Name: o.name, Target: desc, CasesFile: o.cases, GitSHA: run.GitSHA(), EvalmintVersion: Version}
 	s, err := run.Write(o.out, records, meta)
 	if err != nil {
 		return 0, err
@@ -296,6 +314,9 @@ func printRun(s *run.Summary, out string, cases []*schema.Case, stdout, stderr i
 	for _, cat := range s.CategoryNames() {
 		c := s.Categories[cat]
 		fmt.Fprintf(stdout, "  %-20s %d/%d\n", cat, c.Passed, c.N)
+	}
+	if s.OffTrace > 0 {
+		fmt.Fprintf(stderr, "note: %d case(s) went off-trace: the agent called a tool with no matching fixture.\n", s.OffTrace)
 	}
 	rubrics := 0
 	for _, c := range cases {

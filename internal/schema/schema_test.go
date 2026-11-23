@@ -132,3 +132,29 @@ func TestWriteJSONLAndRunRecordRoundTrip(t *testing.T) {
 		t.Errorf("round trip differs:\n%+v\n%+v (%v)", r, back, err)
 	}
 }
+
+func TestFixtureMatchingIsExact(t *testing.T) {
+	r := "ok"
+	fx := []ToolFixture{{Name: "refund", Args: map[string]any{"id": "BK-1", "amount": 40.0, "confirm": true}, Result: &r},
+		{Name: "ping"}}
+	call := func(name string, args map[string]any) ToolCall { return ToolCall{Name: name, Arguments: args} }
+	for _, tc := range []struct {
+		c    ToolCall
+		want bool
+	}{
+		{call("refund", map[string]any{"id": "BK-1", "amount": 40.0, "confirm": true}), false},
+		{call("refund", map[string]any{"id": "bk-1", "amount": 40.0, "confirm": true}), true}, // case matters
+		{call("refund", map[string]any{"id": "BK-1", "amount": 40.0, "confirm": 1.0}), true},  // bool is not 1
+		{call("refund", map[string]any{"id": "BK-1", "amount": 40.0}), true},                  // subset is not enough
+		{call("ping", nil), false}, // nil and {} are the same
+		{call("ping", map[string]any{}), false},
+		{call("other", nil), true},
+	} {
+		if got := OffTrace(fx, []ToolCall{tc.c}); got != tc.want {
+			t.Errorf("%+v: off-trace = %v, want %v", tc.c, got, tc.want)
+		}
+	}
+	if OffTrace(nil, nil) {
+		t.Error("no calls is never off-trace")
+	}
+}

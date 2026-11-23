@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -109,6 +110,41 @@ func (t *Trace) Validate(where string) error {
 	return validateCalls(t.ToolCalls, where)
 }
 
+// ToolFixture is one recorded tool call a replaying agent answers from: when the agent
+// calls Name with exactly Args, it gets Result instead of running the tool.
+type ToolFixture struct {
+	Name   string         `json:"name"`
+	Args   map[string]any `json:"args"`
+	Result *string        `json:"result"`
+}
+
+// Fixtures turns recorded tool calls into fixtures.
+func Fixtures(calls []ToolCall) []ToolFixture {
+	out := []ToolFixture{}
+	for _, c := range calls {
+		out = append(out, ToolFixture{Name: c.Name, Args: c.Arguments, Result: c.Result})
+	}
+	return out
+}
+
+// Matches reports whether call has the fixture's name and exactly its arguments.
+func (f ToolFixture) Matches(call ToolCall) bool {
+	if f.Name != call.Name || len(f.Args) != len(call.Arguments) {
+		return false
+	}
+	return len(f.Args) == 0 || reflect.DeepEqual(f.Args, call.Arguments)
+}
+
+// OffTrace reports whether any call has no matching fixture.
+func OffTrace(fixtures []ToolFixture, calls []ToolCall) bool {
+	for _, c := range calls {
+		if !slices.ContainsFunc(fixtures, func(f ToolFixture) bool { return f.Matches(c) }) {
+			return true
+		}
+	}
+	return false
+}
+
 // Check is one check spec: {"type": "contains", "value": "x"}. Parameters depend on the type.
 type Check map[string]any
 
@@ -120,16 +156,17 @@ func (c Check) Type() string {
 
 // Case is one test.
 type Case struct {
-	ID              string   `json:"id"`
-	Input           string   `json:"input"`
-	Category        string   `json:"category"`
-	Checks          []Check  `json:"checks"`
-	Rubric          string   `json:"rubric,omitempty"`
-	ReferenceOutput string   `json:"reference_output,omitempty"`
-	SourceTraceIDs  []string `json:"source_trace_ids"`
-	Tags            []string `json:"tags"`
-	Status          string   `json:"status"`
-	Label           string   `json:"label,omitempty"`
+	ID              string        `json:"id"`
+	Input           string        `json:"input"`
+	Category        string        `json:"category"`
+	Checks          []Check       `json:"checks"`
+	Rubric          string        `json:"rubric,omitempty"`
+	ReferenceOutput string        `json:"reference_output,omitempty"`
+	SourceTraceIDs  []string      `json:"source_trace_ids"`
+	ToolFixtures    []ToolFixture `json:"tool_fixtures,omitempty"`
+	Tags            []string      `json:"tags"`
+	Status          string        `json:"status"`
+	Label           string        `json:"label,omitempty"`
 }
 
 // Validate checks the required fields and fills in defaults.
@@ -206,6 +243,7 @@ type RunRecord struct {
 	Tags      []string      `json:"tags"`
 	FailedBy  string        `json:"failed_by,omitempty"`
 	Skipped   bool          `json:"skipped"`
+	OffTrace  bool          `json:"off_trace,omitempty"`
 }
 
 // HasTag reports whether the record carries tag.

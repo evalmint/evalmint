@@ -97,7 +97,7 @@ func TestCommandTargetRoundTrip(t *testing.T) {
 	py := python(t)
 	s := script(t, "agent.py", "import json,sys\nd=json.load(sys.stdin)\n"+
 		"print(json.dumps({'output': 'echo ' + d['input'], 'tool_calls': [{'name': 't', 'arguments': {}}], 'cost_usd': 0.01}))\n")
-	ct, err := targets.NewCommand(py+" "+s, time.Minute, nil)
+	ct, err := targets.NewCommand(py+" "+s, time.Minute, targets.ToolsLive, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestCommandTargetRoundTrip(t *testing.T) {
 func TestCommandTargetErrors(t *testing.T) {
 	py := python(t)
 	run := func(cmd string, timeout time.Duration) string {
-		ct, err := targets.NewCommand(cmd, timeout, nil)
+		ct, err := targets.NewCommand(cmd, timeout, targets.ToolsLive, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,5 +254,66 @@ func TestGitSHAChecksExitStatus(t *testing.T) {
 	t.Setenv("PATH", bin)
 	if sha := GitSHA(); sha != "" {
 		t.Errorf("GitSHA() = %v, want nil when git fails", sha)
+	}
+}
+
+// fakeAgent writes its stdin and EVALMINT_TOOLS to dir and prints reply.
+func fakeAgent(t *testing.T, dir, reply string) string {
+	t.Helper()
+	p := filepath.Join(dir, "reply.json")
+	if err := os.WriteFile(p, []byte(reply), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return "cat > " + filepath.Join(dir, "stdin.json") + "; echo $EVALMINT_TOOLS > " + filepath.Join(dir, "env") + "; cat " + p
+}
+
+func TestToolFixturesOnStdinAndOffTrace(t *testing.T) {
+	c := mkCase(t, `{"tool_fixtures": [{"name": "lookup", "args": {"id": "BK-1"}, "result": "{\"ok\": true}"}]}`)
+	for _, tc := range []struct {
+		mode        targets.ToolMode
+		call        string
+		offTrace    bool
+		wantPayload string
+	}{
+		{targets.ToolsReplay, `{"name": "lookup", "arguments": {"id": "BK-1"}}`, false, `"tool_fixtures":[{"name":"lookup","args":{"id":"BK-1"},"result":"{\"ok\": true}"}]`},
+		{targets.ToolsReplay, `{"name": "lookup", "arguments": {"id": "BK-2"}, "error": true}`, true, `"tool_fixtures"`},
+		{targets.ToolsLive, `{"name": "lookup", "arguments": {"id": "BK-2"}}`, false, ""},
+	} {
+		dir := t.TempDir()
+		ct, err := targets.NewCommand(fakeAgent(t, dir, `{"output": "BK-1", "tool_calls": [`+tc.call+`]}`), time.Minute, tc.mode, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := Case(c, ct, nil)
+		if err != nil || r.Error != "" || r.OffTrace != tc.offTrace {
+			t.Errorf("%s %s: record %+v, err %v", tc.mode, tc.call, r, err)
+		}
+		stdin, _ := os.ReadFile(filepath.Join(dir, "stdin.json"))
+		env, _ := os.ReadFile(filepath.Join(dir, "env"))
+		if strings.TrimSpace(string(env)) != string(tc.mode) {
+			t.Errorf("EVALMINT_TOOLS = %q, want %s", env, tc.mode)
+		}
+		if tc.wantPayload == "" && strings.Contains(string(stdin), "tool_fixtures") {
+			t.Errorf("live mode sent fixtures: %s", stdin)
+		}
+		if !strings.Contains(string(stdin), tc.wantPayload) {
+			t.Errorf("stdin = %s, want %s", stdin, tc.wantPayload)
+		}
+	}
+}
+
+func TestReplayModeSendsEmptyFixturesAndCountsOffTrace(t *testing.T) {
+	dir := t.TempDir()
+	ct, _ := targets.NewCommand(fakeAgent(t, dir, `{"output": "BK-1", "tool_calls": [{"name": "refund"}]}`), time.Minute, targets.ToolsReplay, nil)
+	r, _ := Case(mkCase(t, ""), ct, nil)
+	stdin, _ := os.ReadFile(filepath.Join(dir, "stdin.json"))
+	if !strings.Contains(string(stdin), `"tool_fixtures":[]`) || !r.OffTrace {
+		t.Errorf("stdin %s, off-trace %v", stdin, r.OffTrace)
+	}
+	if s := Summarize([]*schema.RunRecord{r, {CaseID: "b", Passed: true}}); s.OffTrace != 1 {
+		t.Errorf("summary off_trace = %d", s.OffTrace)
+	}
+	if _, err := targets.NewCommand("x", time.Minute, "maybe", nil); err == nil {
+		t.Error("bad tool mode accepted")
 	}
 }

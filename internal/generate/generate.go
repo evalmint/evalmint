@@ -178,8 +178,8 @@ func toCase(p map[string]any, n int) (*schema.Case, error) {
 	return c, nil
 }
 
-// selfCheck runs the case's checks against its source trace when that trace is known
-// and not flagged as a failure.
+// selfCheck gives the case the tool calls of its source trace as fixtures, and runs the
+// case's checks against that trace when it is not flagged as a failure.
 func selfCheck(c *schema.Case, n int, byID map[string]*schema.Trace) error {
 	var src *schema.Trace
 	for _, id := range c.SourceTraceIDs {
@@ -187,7 +187,11 @@ func selfCheck(c *schema.Case, n int, byID map[string]*schema.Trace) error {
 			break
 		}
 	}
-	if src == nil || src.Metadata["failure"] == true {
+	if src == nil {
+		return nil
+	}
+	c.ToolFixtures = schema.Fixtures(src.ToolCalls)
+	if src.Metadata["failure"] == true {
 		return nil
 	}
 	obs := checks.Observation{Output: src.Output, ToolCalls: src.ToolCalls, LatencyMs: src.LatencyMs, CostUSD: src.CostUSD}
