@@ -91,7 +91,7 @@ func Names() []string {
 func need(spec *pyc.Object, key string) (any, error) {
 	v, ok := spec.Get(key)
 	if !ok {
-		return nil, fmt.Errorf("check '%s' needs parameter '%s'", pyc.Str(spec.GetOr("type", nil)), key)
+		return nil, fmt.Errorf("needs parameter '%s'", key)
 	}
 	return v, nil
 }
@@ -131,12 +131,14 @@ func argsMatch(want, got *pyc.Object) bool {
 			if pyc.Lower(pyc.Strip(ws)) != pyc.Lower(pyc.Strip(gs)) {
 				return false
 			}
-		} else if !pyc.Equal(wv, gv) {
+		} else if isBool(wv) != isBool(gv) || !pyc.Equal(wv, gv) {
 			return false
 		}
 	}
 	return true
 }
+
+func isBool(v any) bool { _, ok := v.(bool); return ok }
 
 // digitValue maps any Unicode decimal digit to its value, as Python's float() does.
 func digitValue(r rune) rune {
@@ -675,7 +677,7 @@ func Run(specs []*pyc.Object, obs Observation) ([]Result, error) {
 		}
 		r, err := fn(spec, obs)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("check '%s': %w", pyc.Str(spec.GetOr("type", nil)), err)
 		}
 		out = append(out, r)
 	}

@@ -198,3 +198,25 @@ func TestLabelsAndDetailsUsePythonRepr(t *testing.T) {
 		t.Errorf("r = %+v", r)
 	}
 }
+
+func TestValidateSpecPrefixOnce(t *testing.T) {
+	err := ValidateSpec(pyc.MustObject(`{"type": "contains"}`))
+	if err == nil || strings.Count(err.Error(), "check 'contains'") != 1 {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestToolArgsBoolIsNotNumber(t *testing.T) {
+	o := Observation{ToolCalls: pyc.MustLoads(`[{"name": "t", "arguments": {"confirm": 1, "flag": true}}]`).([]any)}
+	for _, spec := range []string{
+		`{"type": "tool_called", "name": "t", "args": {"confirm": true}}`,
+		`{"type": "tool_called", "name": "t", "args": {"flag": 1}}`,
+	} {
+		if one(t, spec, o).Passed {
+			t.Errorf("%s matched", spec)
+		}
+	}
+	if !one(t, `{"type": "tool_called", "name": "t", "args": {"confirm": 1.0, "flag": true}}`, o).Passed {
+		t.Error("1.0 should match 1")
+	}
+}
