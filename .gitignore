@@ -6,3 +6,5 @@ runs/
 demo/
 *.egg-info/
 .env
+/evalmint
+parity-out/
