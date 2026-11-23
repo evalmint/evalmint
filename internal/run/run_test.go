@@ -226,3 +226,26 @@ func TestSummaryAndWriteLoad(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSplitsOnNewlineOnly(t *testing.T) {
+	dir := t.TempDir()
+	line := `{"case_id": "a", "category": "x", "passed": true, "output": "one` + " two three\u0085four" + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "records.jsonl"), []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := Load(dir)
+	if err != nil || len(recs) != 1 || recs[0].Output != "one two three\u0085four" {
+		t.Fatalf("recs = %v err = %v", recs, err)
+	}
+}
+
+func TestGitSHAChecksExitStatus(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\necho abc1234\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if sha := GitSHA(); sha != nil {
+		t.Errorf("GitSHA() = %v, want nil when git fails", sha)
+	}
+}

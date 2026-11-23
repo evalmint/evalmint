@@ -8,7 +8,6 @@ package run
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -216,14 +215,12 @@ func (s *Summary) ToObject() *pyc.Object {
 	return o
 }
 
-// GitSHA is the short HEAD sha, or nil. Like the Python version it returns whatever
-// git printed, whatever the exit code.
+// GitSHA is the short HEAD sha, or nil when git fails or is missing.
 func GitSHA() any {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "git", "rev-parse", "--short", "HEAD").Output()
-	var exitErr *exec.ExitError
-	if err != nil && !errors.As(err, &exitErr) {
+	if err != nil {
 		return nil
 	}
 	if s := pyc.Strip(string(out)); s != "" {
@@ -264,7 +261,7 @@ func Load(runDir string) ([]*schema.RunRecord, error) {
 		return nil, err
 	}
 	out := []*schema.RunRecord{}
-	for _, line := range pyc.SplitLines(text) {
+	for _, line := range pyc.Lines(text) {
 		if pyc.Strip(line) == "" {
 			continue
 		}
