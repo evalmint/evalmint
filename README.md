@@ -8,11 +8,13 @@ Status: week 1 of a 3-week v1 build. See [PLAN.md](PLAN.md) for the architecture
 
 ## Setup (one command)
 
-Needs [uv](https://docs.astral.sh/uv/). No runtime dependencies beyond the Python standard library.
+Needs Go 1.27. The result is a single binary with no runtime dependencies; the only library it uses beyond the Go standard library is a TOML parser.
 
 ```bash
-uv sync          # or: make setup
+go build -o evalmint ./cmd/evalmint    # or: make build, or: go install ./cmd/evalmint
 ```
+
+The Go binary is a port of the original Python implementation, which stays in `src/evalmint/` until parity is accepted. `make parity` runs the demo below with both and fails on any difference (see [Go port](#go-port)).
 
 ## Two-minute demo
 
@@ -23,14 +25,14 @@ Run everything at once with `make demo`, or step by step:
 **1. Import the traces** (normalizes them; `--redact` strips emails, phone numbers, card numbers and IBANs):
 
 ```bash
-uv run evalmint import examples/traces.jsonl --out demo/traces.jsonl --redact
+./evalmint import examples/traces.jsonl --out demo/traces.jsonl --redact
 # imported 60 traces (66 tool calls) from examples/traces.jsonl -> demo/traces.jsonl; 0 skipped; redacted
 ```
 
-**2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way:
+**2. Run the suite against the current agent** (v1). The agent is any command that reads a JSON case on stdin and prints a JSON result on stdout, so your real agent plugs in the same way, whatever its language (the toy agent happens to be a Python script):
 
 ```bash
-uv run evalmint run --cases examples/cases.jsonl --command "python examples/toy_agent.py" \
+./evalmint run --cases examples/cases.jsonl --command "python3 examples/toy_agent.py" \
   --out demo/runs/main --config evalmint.toml
 # main: 27/27 passed (100%); p95 442 ms -> demo/runs/main
 ```
@@ -38,7 +40,7 @@ uv run evalmint run --cases examples/cases.jsonl --command "python examples/toy_
 **3. Run it against a pull request that changed the prompt** (v2 "streamlines" refunds and chattiness):
 
 ```bash
-AGENT_VERSION=v2 uv run evalmint run --cases examples/cases.jsonl --command "python examples/toy_agent.py" \
+AGENT_VERSION=v2 ./evalmint run --cases examples/cases.jsonl --command "python3 examples/toy_agent.py" \
   --out demo/runs/pr-42 --config evalmint.toml
 # pr-42: 13/27 passed (48%); ...
 ```
@@ -46,7 +48,7 @@ AGENT_VERSION=v2 uv run evalmint run --cases examples/cases.jsonl --command "pyt
 **4. Gate the PR against main:**
 
 ```bash
-uv run evalmint gate --baseline demo/runs/main --candidate demo/runs/pr-42 --config evalmint.toml
+./evalmint gate --baseline demo/runs/main --candidate demo/runs/pr-42 --config evalmint.toml
 echo $?   # 1 = BLOCKED
 ```
 
@@ -62,7 +64,7 @@ The gate prints (and writes to `demo/runs/pr-42/gate.md`, and to the GitHub job 
 Gating main against itself passes and exits 0. You can also score the recorded production outputs directly, without running any agent, which is how the nightly drift check will work:
 
 ```bash
-uv run evalmint run --cases examples/cases.jsonl --traces demo/traces.jsonl --out demo/runs/production
+./evalmint run --cases examples/cases.jsonl --traces demo/traces.jsonl --out demo/runs/production
 ```
 
 ## Commands
@@ -104,13 +106,22 @@ All thresholds live in `evalmint.toml` (see the commented file in this repo): ab
 
 ## Privacy
 
-Traces stay where you run the tool. There is no hosted component and no telemetry. Every model call goes through a redacting wrapper (default regex redactor for emails, phone numbers, Luhn-valid card numbers and IBANs, or your own hook), and an optional spend cap stops calls before they exceed it. API keys are read from the environment and never written to records or reports.
+Traces stay where you run the tool. There is no hosted component and no telemetry. Every model call goes through a redacting wrapper (default regex redactor for emails, phone numbers, Luhn-valid card numbers and IBANs; the Python version also accepts your own hook, which the Go port does not support yet), and an optional spend cap stops calls before they exceed it. API keys are read from the environment and never written to records or reports.
 
 ## Development
 
 ```bash
-make test        # about 115 tests, about 1 second, no network, no API key
-make examples    # regenerate the synthetic data (a test fails if it is stale)
+make test        # Go tests (go test ./...): about 1 second, no network, no API key
+make vet         # gofmt and go vet
+make parity      # the demo with the Python CLI and the Go binary; fails on any difference
+make test-python # the Python tests (needs uv)
+make examples    # regenerate the synthetic data (a test fails if it is stale; needs uv)
 ```
+
+## Go port
+
+The CLI was first written in Python (`src/evalmint/`, tests in `tests/`). The Go port in `cmd/evalmint` and `internal/` has the same commands, flags, exit codes, stdout lines and files, and reads and writes the same JSON shapes with the same key order. Each Python test has a Go counterpart. `scripts/parity.sh` runs the demo above with both implementations into separate directories and compares exit codes, stdout and stderr, pass and fail per case, every number in `summary.json`, and the gate verdict and failing rules; it also requires every output file to be byte-identical. The Python version remains the reference until parity is accepted, then it goes.
+
+Known differences, all on input the demo never produces: custom redact hooks (`[redact] hook`) name Python functions and are rejected; user regexes in checks run on Go's RE2 engine, so lookarounds and backreferences are invalid and `\w`, `\d` and `\b` match ASCII only; TOML syntax errors and argparse-style usage messages are worded differently; malformed input that makes the Python version crash with a traceback is a clean `error:` line with exit code 2 in Go.
 
 Functional Source License 1.1 with an Apache 2.0 future licence (FSL-1.1-ALv2), see LICENSE.md. You can read, run, modify and use it for any purpose except offering a competing product or service; each version becomes Apache 2.0 two years after its release.
