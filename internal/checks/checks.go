@@ -19,7 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // DefaultRefusal are the refusal patterns used when a check gives none.

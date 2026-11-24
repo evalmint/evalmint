@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/smartywak/evalmint/internal/config"
-	"github.com/smartywak/evalmint/internal/run"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/config"
+	"github.com/evalmint/evalmint/internal/run"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // Rule is one gate rule result.

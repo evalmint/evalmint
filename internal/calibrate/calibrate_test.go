@@ -4,11 +4,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/grader"
-	"github.com/smartywak/evalmint/internal/llm"
-	"github.com/smartywak/evalmint/internal/run"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/checks"
+	"github.com/evalmint/evalmint/internal/grader"
+	"github.com/evalmint/evalmint/internal/llm"
+	"github.com/evalmint/evalmint/internal/run"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 func repeat(p Pair, n int) []Pair {

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/config"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/config"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 func cfg(t *testing.T) *config.Config {

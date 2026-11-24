@@ -20,9 +20,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/schema"
-	"github.com/smartywak/evalmint/internal/targets"
+	"github.com/evalmint/evalmint/internal/checks"
+	"github.com/evalmint/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/targets"
 )
 
 // Grader judges one case.

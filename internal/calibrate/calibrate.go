@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/run"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/checks"
+	"github.com/evalmint/evalmint/internal/run"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // Pair is one (human, grader) label pair.

@@ -18,13 +18,13 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/smartywak/evalmint/internal/config"
-	"github.com/smartywak/evalmint/internal/gate"
-	"github.com/smartywak/evalmint/internal/importers"
-	"github.com/smartywak/evalmint/internal/redact"
-	"github.com/smartywak/evalmint/internal/run"
-	"github.com/smartywak/evalmint/internal/schema"
-	"github.com/smartywak/evalmint/internal/targets"
+	"github.com/evalmint/evalmint/internal/config"
+	"github.com/evalmint/evalmint/internal/gate"
+	"github.com/evalmint/evalmint/internal/importers"
+	"github.com/evalmint/evalmint/internal/redact"
+	"github.com/evalmint/evalmint/internal/run"
+	"github.com/evalmint/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/targets"
 )
 
 // Version is the evalmint version.

@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // Result holds the traces that imported cleanly and one message per bad entry.

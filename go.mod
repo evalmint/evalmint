@@ -1,4 +1,4 @@
-module github.com/smartywak/evalmint
+module github.com/evalmint/evalmint
 
 go 1.27
 

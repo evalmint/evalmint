@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/llm"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/checks"
+	"github.com/evalmint/evalmint/internal/llm"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 func mkCase(t *testing.T) *schema.Case {

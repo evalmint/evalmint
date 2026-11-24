@@ -14,9 +14,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/llm"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/checks"
+	"github.com/evalmint/evalmint/internal/llm"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // System is the system prompt for case proposal.

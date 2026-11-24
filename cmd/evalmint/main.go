@@ -5,7 +5,7 @@ package main
 import (
 	"os"
 
-	"github.com/smartywak/evalmint/internal/cli"
+	"github.com/evalmint/evalmint/internal/cli"
 )
 
 func main() {

@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/smartywak/evalmint/internal/config"
-	"github.com/smartywak/evalmint/internal/gate"
-	"github.com/smartywak/evalmint/internal/run"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/config"
+	"github.com/evalmint/evalmint/internal/gate"
+	"github.com/evalmint/evalmint/internal/run"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // Policy is the [switch] section with defaults filled in.

@@ -26,8 +26,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smartywak/evalmint/internal/checks"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/checks"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // Result is a target's answer for one case. Error is empty on success. OffTrace is set

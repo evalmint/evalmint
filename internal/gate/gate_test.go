@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/config"
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/config"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 // These tests port tests/test_config_gate.py, which covers config and gate together.

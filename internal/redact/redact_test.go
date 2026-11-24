@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 func TestRedactsEmailPhoneCardIBAN(t *testing.T) {

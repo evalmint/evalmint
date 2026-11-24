@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/smartywak/evalmint/internal/redact"
+	"github.com/evalmint/evalmint/internal/redact"
 )
 
 // Response is one model reply.

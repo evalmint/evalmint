@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smartywak/evalmint/internal/schema"
+	"github.com/evalmint/evalmint/internal/schema"
 )
 
 func f(v float64) *float64 { return &v }
