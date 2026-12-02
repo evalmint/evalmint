@@ -1,9 +1,9 @@
 // OpenAI-compatible chat/completions client over net/http: no SDK, so it talks to
-// vLLM, Ollama, LM Studio, OpenRouter and hosted OpenAI alike. This is the priority
-// adapter because owned and air-gapped models are the point; a local endpoint needs no
-// key. Structured output (response_format) is deliberately not sent: support varies
-// across these servers, and the grader prompt already demands bare JSON, which the
-// grader parses and treats as "error" when it does not.
+// vLLM, Ollama, LM Studio, OpenRouter and hosted OpenAI alike. A local, self-hosted
+// endpoint needs no key, so a run can stay entirely on your own machine. Structured
+// output (response_format) is deliberately not sent: support varies across these
+// servers, and the grader prompt already demands bare JSON, which the grader parses
+// and treats as "error" when it does not.
 package llm
 
 import (
