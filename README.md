@@ -4,7 +4,7 @@ Regression tests for AI agents, built from your own production traces.
 
 `evalmint` imports the traces of a text or tool-calling agent, turns them into a test suite with deterministic checks first (an LLM grader only where a check cannot capture the behaviour), runs the suite on every change, and blocks the merge when the agent gets worse. Later it re-runs the suite on cheaper or open-weight models and gives a switch, wait or stay verdict.
 
-Status: week 1 of a 3-week v1 build. See [PLAN.md](PLAN.md) for the architecture, the data model and what is still to come. Local only, nothing is published.
+Status: early v1, under active development; the deterministic core (import, run, gate) and the LLM grader are in place, with more importers, calibration and the model-switch report to come. Source-available under the Functional Source License ([FSL-1.1-ALv2](LICENSE.md)): read it, run it, and modify it for your own use; it converts to Apache 2.0 after two years.
 
 ## Setup (one command)
 
