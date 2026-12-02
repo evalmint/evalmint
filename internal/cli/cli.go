@@ -20,7 +20,9 @@ import (
 
 	"github.com/evalmint/evalmint/internal/config"
 	"github.com/evalmint/evalmint/internal/gate"
+	"github.com/evalmint/evalmint/internal/grader"
 	"github.com/evalmint/evalmint/internal/importers"
+	"github.com/evalmint/evalmint/internal/llm"
 	"github.com/evalmint/evalmint/internal/redact"
 	"github.com/evalmint/evalmint/internal/run"
 	"github.com/evalmint/evalmint/internal/schema"
@@ -192,7 +194,7 @@ func reportSkipped(errs []string, stderr io.Writer) {
 type runOpts struct {
 	cases, command, traces, out, name, config, tools string
 	timeout                                          float64
-	timeoutSet, onlyApproved                         bool
+	timeoutSet, onlyApproved, grade                  bool
 }
 
 func parseRun(args []string, stderr io.Writer) (*runOpts, error) {
@@ -206,6 +208,7 @@ func parseRun(args []string, stderr io.Writer) (*runOpts, error) {
 	fs.StringVar(&o.config, "config", "", "evalmint.toml")
 	fs.Float64Var(&o.timeout, "timeout", 0, "seconds per case, greater than 0 (default: [run] timeout_s, or 60)")
 	fs.BoolVar(&o.onlyApproved, "only-approved", false, "run only cases with status approved")
+	fs.BoolVar(&o.grade, "grade", false, "run the LLM grader on cases with a rubric (needs a [grader] in the config; spends money)")
 	fs.StringVar(&o.tools, "tools", "", "replay: agents answer tool calls from the cases' tool_fixtures; live: agents run real tools\n(default: replay when any case has fixtures, else live)")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -279,12 +282,26 @@ func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	onlyApproved := o.onlyApproved || cfg.Run.OnlyApproved
+	rubrics := countRubrics(cases, onlyApproved)
+
+	var g run.Grader
+	var client *llm.RedactingClient
+	if o.grade {
+		if rubrics == 0 {
+			return 0, errors.New("--grade was given but no case to run has a rubric")
+		}
+		if g, client, err = buildGrader(cfg.Grader); err != nil {
+			return 0, err
+		}
+	}
+
 	meta := run.Meta{CasesFile: o.cases, EvalmintVersion: Version}
 	target, err := makeTarget(o, cfg, cases, &meta)
 	if err != nil {
 		return 0, err
 	}
-	records, err := run.Suite(cases, target, nil, o.onlyApproved || cfg.Run.OnlyApproved)
+	records, err := run.Suite(cases, target, g, onlyApproved)
 	if err != nil {
 		return 0, err
 	}
@@ -300,11 +317,50 @@ func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	printRun(s, o.out, cases, stdout, stderr)
+	printRun(s, o.out, records, rubrics, o.grade, client, stdout, stderr)
 	return 0, nil
 }
 
-func printRun(s *run.Summary, out string, cases []*schema.Case, stdout, stderr io.Writer) {
+// countRubrics counts cases that will actually run (respecting --only-approved) and carry
+// a rubric, so notes about grading match the set that ran.
+func countRubrics(cases []*schema.Case, onlyApproved bool) int {
+	n := 0
+	for _, c := range cases {
+		if onlyApproved && c.Status != "approved" {
+			continue
+		}
+		if c.Rubric != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// buildGrader builds the LLM grader from [grader] config, wrapped in a RedactingClient so
+// PII is redacted before every call and spend stops at the cap. The max_usd cap is
+// best-effort: it is checked before each call, so the last call can overshoot, and an
+// endpoint that reports no usage (or has no prices set) counts as free. The real ceiling
+// does not depend on prices: one call per rubric case, no retries, each with a capped
+// output, so the worst case is (rubric cases) bounded calls.
+func buildGrader(gc config.GraderClient) (run.Grader, *llm.RedactingClient, error) {
+	if gc.BaseURL == "" || gc.Model == "" {
+		return nil, nil, errors.New("--grade needs [grader] base_url and model in the config")
+	}
+	key := ""
+	if gc.APIKeyEnv != "" {
+		key = os.Getenv(gc.APIKeyEnv)
+	}
+	oa := llm.NewOpenAI(gc.BaseURL, gc.Model, key)
+	oa.InPricePer1K, oa.OutPricePer1K = gc.InPricePer1K, gc.OutPricePer1K
+	client := llm.NewRedacting(oa)
+	if gc.MaxUSD != nil {
+		client.MaxUSD = *gc.MaxUSD
+	}
+	return grader.LLM{Client: client}.Grade, client, nil
+}
+
+func printRun(s *run.Summary, out string, records []*schema.RunRecord, rubrics int, graded bool,
+	client *llm.RedactingClient, stdout, stderr io.Writer) {
 	skipped := ""
 	if s.Skipped > 0 {
 		skipped = fmt.Sprintf(", %d skipped", s.Skipped)
@@ -318,15 +374,17 @@ func printRun(s *run.Summary, out string, cases []*schema.Case, stdout, stderr i
 	if s.OffTrace > 0 {
 		fmt.Fprintf(stderr, "note: %d case(s) went off-trace: the agent called a tool with no matching fixture.\n", s.OffTrace)
 	}
-	rubrics := 0
-	for _, c := range cases {
-		if c.Rubric != "" {
-			rubrics++
+	if graded {
+		n := 0
+		for _, r := range records {
+			if r.Grader != nil {
+				n++
+			}
 		}
-	}
-	if rubrics > 0 {
-		fmt.Fprintf(stderr, "note: %d case(s) have a rubric; the LLM grader is not wired into the CLI yet, "+
-			"so only their deterministic checks ran.\n", rubrics)
+		fmt.Fprintf(stderr, "grader: %d case(s) graded with %s, $%.4f spent.\n", n, client.Model(), client.SpentUSD)
+	} else if rubrics > 0 {
+		fmt.Fprintf(stderr, "note: %d case(s) have a rubric; run again with --grade (and a [grader] config) "+
+			"to score them with the LLM grader.\n", rubrics)
 	}
 }
 

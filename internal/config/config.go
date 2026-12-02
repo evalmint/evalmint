@@ -54,6 +54,17 @@ type Gate struct {
 	MaxOffTrace *float64 `toml:"max_off_trace"`
 }
 
+// GraderClient is the [grader] section: how to reach the LLM grader. It is used only when
+// `evalmint run --grade` is given; committed config alone never starts spending.
+type GraderClient struct {
+	BaseURL       string   `toml:"base_url"`
+	Model         string   `toml:"model"`
+	APIKeyEnv     string   `toml:"api_key_env"`
+	MaxUSD        *float64 `toml:"max_usd"`
+	InPricePer1K  float64  `toml:"input_price_per_1k"`
+	OutPricePer1K float64  `toml:"output_price_per_1k"`
+}
+
 // Switch is the [switch] section.
 type Switch struct {
 	MinSavingsPct *float64 `toml:"min_savings_pct"`
@@ -65,6 +76,7 @@ type Switch struct {
 type Config struct {
 	Project map[string]any `toml:"project"`
 	Gate    Gate           `toml:"gate"`
+	Grader  GraderClient   `toml:"grader"`
 	Redact  struct {
 		Hook     string `toml:"hook"`
 		OnImport bool   `toml:"on_import"`
@@ -91,6 +103,11 @@ func Parse(text string) (*Config, error) {
 			return nil, errf("[gate.floors] %s must be a pass rate between 0 and 1", cat)
 		}
 	}
+	if g := c.Grader; g.MaxUSD != nil && !(*g.MaxUSD > 0) {
+		return nil, errf("[grader] max_usd must be greater than 0")
+	} else if g.InPricePer1K < 0 || g.OutPricePer1K < 0 {
+		return nil, errf("[grader] prices must not be negative")
+	}
 	return c, nil
 }
 
@@ -98,7 +115,7 @@ func unknown(k toml.Key) error {
 	parent := strings.Join(k[:len(k)-1], ".")
 	switch parent {
 	case "":
-		return errf("unknown section [%s]; known: gate, project, redact, run, switch", k[0])
+		return errf("unknown section [%s]; known: gate, grader, project, redact, run, switch", k[0])
 	case "gate":
 		return errf("unknown section or key [%s]", k)
 	}
