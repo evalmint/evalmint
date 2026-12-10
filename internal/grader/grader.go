@@ -6,6 +6,7 @@
 package grader
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -48,7 +49,10 @@ func FormatToolResults(calls []schema.ToolCall, limit int) string {
 	parts := make([]string, len(calls))
 	for i, c := range calls {
 		tag := map[bool]string{false: "OK", true: "ERROR"}[c.Error]
-		args, _ := schema.Marshal(c.Arguments)
+		args, err := schema.Marshal(c.Arguments)
+		if err != nil {
+			args = []byte(fmt.Sprint(c.Arguments))
+		}
 		result := "null"
 		if c.Result != nil {
 			result = *c.Result
@@ -71,8 +75,8 @@ type LLM struct{ Client llm.Client }
 
 // Grade returns the verdict; an unparseable reply gives verdict "error". Client errors
 // (such as the spend cap) are returned.
-func (g LLM) Grade(c *schema.Case, obs checks.Observation) (*schema.Verdict, error) {
-	r, err := g.Client.Complete(System, BuildPrompt(c, obs), VerdictSchema())
+func (g LLM) Grade(ctx context.Context, c *schema.Case, obs checks.Observation) (*schema.Verdict, error) {
+	r, err := g.Client.Complete(ctx, System, BuildPrompt(c, obs), VerdictSchema())
 	if err != nil {
 		return nil, err
 	}

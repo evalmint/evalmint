@@ -11,12 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -26,11 +26,11 @@ import (
 )
 
 // Grader judges one case.
-type Grader func(c *schema.Case, obs checks.Observation) (*schema.Verdict, error)
+type Grader func(ctx context.Context, c *schema.Case, obs checks.Observation) (*schema.Verdict, error)
 
 // Case runs one case.
-func Case(c *schema.Case, target targets.Target, grader Grader) (*schema.RunRecord, error) {
-	res := target.Run(c)
+func Case(ctx context.Context, c *schema.Case, target targets.Target, grader Grader) (*schema.RunRecord, error) {
+	res := target.Run(ctx, c)
 	rec := &schema.RunRecord{
 		CaseID: c.ID, Category: c.Category, Output: res.Obs.Output, ToolCalls: res.Obs.ToolCalls,
 		Checks: []schema.CheckResult{}, LatencyMs: res.Obs.LatencyMs, CostUSD: res.Obs.CostUSD,
@@ -51,17 +51,17 @@ func Case(c *schema.Case, target targets.Target, grader Grader) (*schema.RunReco
 			return rec, nil
 		}
 	}
-	return grade(rec, c, res.Obs, grader)
+	return grade(ctx, rec, c, res.Obs, grader)
 }
 
-func grade(rec *schema.RunRecord, c *schema.Case, obs checks.Observation, grader Grader) (*schema.RunRecord, error) {
+func grade(ctx context.Context, rec *schema.RunRecord, c *schema.Case, obs checks.Observation, grader Grader) (*schema.RunRecord, error) {
 	switch {
 	case c.Rubric == "":
 	case grader == nil && len(c.Checks) == 0:
 		rec.Skipped = true
 		return rec, nil
 	case grader != nil:
-		g, err := grader(c, obs)
+		g, err := grader(ctx, c, obs)
 		if err != nil {
 			return nil, err
 		}
@@ -89,16 +89,19 @@ func Validate(cases []*schema.Case) error {
 }
 
 // Suite validates every case, then runs every case, or only approved ones.
-func Suite(cases []*schema.Case, target targets.Target, grader Grader, onlyApproved bool) ([]*schema.RunRecord, error) {
+func Suite(ctx context.Context, cases []*schema.Case, target targets.Target, grader Grader, onlyApproved bool) ([]*schema.RunRecord, error) {
 	if err := Validate(cases); err != nil {
 		return nil, err
 	}
 	out := []*schema.RunRecord{}
 	for _, c := range cases {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if onlyApproved && c.Status != "approved" {
 			continue
 		}
-		r, err := Case(c, target, grader)
+		r, err := Case(ctx, c, target, grader)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +116,7 @@ func Pct(xs []float64, q float64) float64 {
 		return 0
 	}
 	s := slices.Clone(xs)
-	sort.Float64s(s)
+	slices.Sort(s)
 	return s[int(math.Round(q*float64(len(s)-1)))]
 }
 
@@ -170,12 +173,7 @@ type Summary struct {
 
 // CategoryNames returns the categories sorted.
 func (s *Summary) CategoryNames() []string {
-	var out []string
-	for k := range s.Categories {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(s.Categories))
 }
 
 func (s *Summary) add(r *schema.RunRecord) {

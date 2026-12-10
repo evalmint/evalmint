@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,7 +68,12 @@ func TestLoad(t *testing.T) {
 	// real file round-trips and the path is in the error on bad content
 	p := filepath.Join(t.TempDir(), "c.toml")
 	os.WriteFile(p, []byte("[gate]\nbogus = 1\n"), 0o644)
-	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), p) {
+	_, err := Load(p)
+	if err == nil || !strings.Contains(err.Error(), p) {
 		t.Errorf("Load(bad) err = %v, want path %q", err, p)
+	}
+	var cfgErr *Error
+	if !errors.As(err, &cfgErr) || errors.Unwrap(err) == nil {
+		t.Errorf("Load(bad) err = %v, want wrapped *Error", err)
 	}
 }

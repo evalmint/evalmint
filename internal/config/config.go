@@ -12,11 +12,18 @@ import (
 )
 
 // Error is a configuration error.
-type Error struct{ Msg string }
+type Error struct {
+	Msg string
+	Err error
+}
 
 func (e *Error) Error() string { return e.Msg }
+func (e *Error) Unwrap() error { return e.Err }
 
-func errf(format string, a ...any) *Error { return &Error{Msg: fmt.Sprintf(format, a...)} }
+func errf(format string, a ...any) *Error {
+	err := fmt.Errorf(format, a...)
+	return &Error{Msg: err.Error(), Err: errors.Unwrap(err)}
+}
 
 // Absolute holds the [gate.absolute] limits on the candidate alone.
 type Absolute struct {
@@ -93,7 +100,7 @@ func Parse(text string) (*Config, error) {
 	c := &Config{}
 	md, err := toml.Decode(text, c)
 	if err != nil {
-		return nil, &Error{err.Error()}
+		return nil, &Error{Msg: err.Error(), Err: err}
 	}
 	if keys := md.Undecoded(); len(keys) > 0 {
 		return nil, unknown(keys[0])
@@ -136,7 +143,7 @@ func Load(path string) (*Config, error) {
 	}
 	c, err := Parse(string(b))
 	if err != nil {
-		return nil, errf("%s: %v", path, err)
+		return nil, errf("%s: %w", path, err)
 	}
 	return c, nil
 }

@@ -1,7 +1,9 @@
 package run
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,8 +49,8 @@ func mkCase(t *testing.T, extra string) *schema.Case {
 
 type fixed struct{ r targets.Result }
 
-func (f fixed) Name() string                    { return "fixed" }
-func (f fixed) Run(*schema.Case) targets.Result { return f.r }
+func (f fixed) Name() string                                     { return "fixed" }
+func (f fixed) Run(context.Context, *schema.Case) targets.Result { return f.r }
 
 func newFixed(output, err string) fixed {
 	return fixed{targets.Result{Obs: checks.Observation{Output: output, ToolCalls: []schema.ToolCall{}, LatencyMs: f(100), CostUSD: f(0.001)}, Error: err}}
@@ -82,13 +84,14 @@ func TestReplayByTraceIDThenInput(t *testing.T) {
 		trace(t, `{"id": "t1", "input": "where is BK-1?", "output": "BK-1 is booked", "latency_ms": 5}`),
 		trace(t, `{"id": "t2", "input": "other", "output": "nope"}`),
 	})
-	if got := rt.Run(mkCase(t, `{"source_trace_ids": ["t2"]}`)).Obs.Output; got != "nope" {
+	ctx := context.Background()
+	if got := rt.Run(ctx, mkCase(t, `{"source_trace_ids": ["t2"]}`)).Obs.Output; got != "nope" {
 		t.Errorf("by id: %q", got)
 	}
-	if got := rt.Run(mkCase(t, "")).Obs.Output; got != "BK-1 is booked" {
+	if got := rt.Run(ctx, mkCase(t, "")).Obs.Output; got != "BK-1 is booked" {
 		t.Errorf("by input: %q", got)
 	}
-	if rt.Run(mkCase(t, `{"input": "unknown"}`)).Error == "" {
+	if rt.Run(ctx, mkCase(t, `{"input": "unknown"}`)).Error == "" {
 		t.Error("unknown input should be an error")
 	}
 }
@@ -101,7 +104,7 @@ func TestCommandTargetRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := ct.Run(mkCase(t, ""))
+	r := ct.Run(context.Background(), mkCase(t, ""))
 	if r.Error != "" || r.Obs.Output != "echo where is BK-1?" || *r.Obs.CostUSD != 0.01 {
 		t.Fatalf("r = %+v", r)
 	}
@@ -117,7 +120,7 @@ func TestCommandTargetErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ct.Run(mkCase(t, "")).Error
+		return ct.Run(context.Background(), mkCase(t, "")).Error
 	}
 	for _, tc := range []struct {
 		body, want string
@@ -147,7 +150,7 @@ func TestRunCasePaths(t *testing.T) {
 		{"nothing", "", false, "checks"},
 		{"", "boom", false, "error"},
 	} {
-		r, err := Case(mkCase(t, ""), newFixed(tc.output, tc.err), nil)
+		r, err := Case(context.Background(), mkCase(t, ""), newFixed(tc.output, tc.err), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,16 +165,16 @@ func TestRunCasePaths(t *testing.T) {
 
 func TestGraderOnlyRunsAfterChecksPass(t *testing.T) {
 	var calls []string
-	g := func(c *schema.Case, _ checks.Observation) (*schema.Verdict, error) {
+	g := func(_ context.Context, c *schema.Case, _ checks.Observation) (*schema.Verdict, error) {
 		calls = append(calls, c.ID)
 		return &schema.Verdict{Verdict: "fail", Reason: "rude"}, nil
 	}
 	c := mkCase(t, `{"rubric": "polite"}`)
-	r, _ := Case(c, newFixed("nothing", ""), g)
+	r, _ := Case(context.Background(), c, newFixed("nothing", ""), g)
 	if r.FailedBy != "checks" || len(calls) != 0 {
 		t.Fatalf("r = %+v calls = %v", r, calls)
 	}
-	r, _ = Case(c, newFixed("BK-1 ok", ""), g)
+	r, _ = Case(context.Background(), c, newFixed("BK-1 ok", ""), g)
 	if r.FailedBy != "grader" || r.Grader.Reason != "rude" || strings.Join(calls, ",") != "c1" {
 		t.Fatalf("r = %+v calls = %v", r, calls)
 	}
@@ -179,7 +182,7 @@ func TestGraderOnlyRunsAfterChecksPass(t *testing.T) {
 
 func TestRubricOnlyCaseWithoutGraderIsSkipped(t *testing.T) {
 	c := decode[schema.Case](t, `{"id": "c", "input": "x", "rubric": "polite"}`, "")
-	r, _ := Case(c, newFixed("hi", ""), nil)
+	r, _ := Case(context.Background(), c, newFixed("hi", ""), nil)
 	if !r.Skipped || r.Passed {
 		t.Fatalf("r = %+v", r)
 	}
@@ -190,9 +193,14 @@ func TestRubricOnlyCaseWithoutGraderIsSkipped(t *testing.T) {
 
 func TestOnlyApprovedFilter(t *testing.T) {
 	cases := []*schema.Case{mkCase(t, `{"id": "a", "status": "approved"}`), mkCase(t, `{"id": "b"}`)}
-	recs, err := Suite(cases, newFixed("BK-1", ""), nil, true)
+	recs, err := Suite(context.Background(), cases, newFixed("BK-1", ""), nil, true)
 	if err != nil || len(recs) != 1 || recs[0].CaseID != "a" {
 		t.Fatalf("recs = %v err = %v", recs, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Suite(ctx, cases, newFixed("BK-1", ""), nil, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 
@@ -284,7 +292,7 @@ func TestToolFixturesOnStdinAndOffTrace(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := Case(c, ct, nil)
+		r, err := Case(context.Background(), c, ct, nil)
 		if err != nil || r.Error != "" || r.OffTrace != tc.offTrace {
 			t.Errorf("%s %s: record %+v, err %v", tc.mode, tc.call, r, err)
 		}
@@ -305,7 +313,7 @@ func TestToolFixturesOnStdinAndOffTrace(t *testing.T) {
 func TestReplayModeSendsEmptyFixturesAndCountsOffTrace(t *testing.T) {
 	dir := t.TempDir()
 	ct, _ := targets.NewCommand(fakeAgent(t, dir, `{"output": "BK-1", "tool_calls": [{"name": "refund"}]}`), time.Minute, targets.ToolsReplay, nil)
-	r, _ := Case(mkCase(t, ""), ct, nil)
+	r, _ := Case(context.Background(), mkCase(t, ""), ct, nil)
 	stdin, _ := os.ReadFile(filepath.Join(dir, "stdin.json"))
 	if !strings.Contains(string(stdin), `"tool_fixtures":[]`) || !r.OffTrace {
 		t.Errorf("stdin %s, off-trace %v", stdin, r.OffTrace)

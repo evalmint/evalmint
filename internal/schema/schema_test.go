@@ -2,6 +2,7 @@ package schema
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -156,5 +157,35 @@ func TestFixtureMatchingIsExact(t *testing.T) {
 	}
 	if OffTrace(nil, nil) {
 		t.Error("no calls is never off-trace")
+	}
+}
+
+func TestParseErrorUnwrap(t *testing.T) {
+	_, err := Parse[Trace]([]byte("{not json"), "test:1")
+	var schemaErr *Error
+	if !errors.As(err, &schemaErr) {
+		t.Fatalf("err = %v, want *Error", err)
+	}
+	var synErr *json.SyntaxError
+	if !errors.As(err, &synErr) {
+		t.Fatalf("err = %v, want wrapped *json.SyntaxError", err)
+	}
+}
+
+func TestReadLinesLargeLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "big.jsonl")
+	big := strings.Repeat("a", 128*1024)
+	if err := os.WriteFile(p, []byte(big+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := ReadLines(p, func(n int, line []byte) error {
+		got = string(line)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got != big {
+		t.Errorf("len(got) = %d, want %d", len(got), len(big))
 	}
 }

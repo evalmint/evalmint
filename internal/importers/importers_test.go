@@ -1,6 +1,8 @@
 package importers
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -98,5 +100,13 @@ func TestNumericIDAndObjectResult(t *testing.T) {
 	res := load(t, writeLines(t, `{"id": 7, "input": "q", "output": "r", "tools": [{"name": "t", "result": {"ok": true}}]}`))
 	if len(res.Errors) != 0 || res.Traces[0].ID != "7" || *res.Traces[0].ToolCalls[0].Result != `{"ok":true}` {
 		t.Fatalf("res = %+v %+v", res, res.Traces)
+	}
+}
+
+func TestParseLineUnwrapsJSONError(t *testing.T) {
+	_, err := parseLine([]byte("{bad json"), "file:1")
+	var synErr *json.SyntaxError
+	if !errors.As(err, &synErr) {
+		t.Fatalf("err = %v, want wrapped *json.SyntaxError", err)
 	}
 }

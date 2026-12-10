@@ -5,6 +5,7 @@
 package calibrate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -125,7 +126,7 @@ type Labelled struct {
 }
 
 // Calibrate grades every labelled rubric case and scores agreement with the labels.
-func Calibrate(items []Labelled, grader run.Grader) (Result, error) {
+func Calibrate(ctx context.Context, items []Labelled, grader run.Grader) (Result, error) {
 	var human, verdicts []string
 	var rows []Item
 	for _, it := range items {
@@ -133,7 +134,7 @@ func Calibrate(items []Labelled, grader run.Grader) (Result, error) {
 		if c.Label == "" || c.Rubric == "" {
 			continue
 		}
-		g, err := grader(c, it.Obs)
+		g, err := grader(ctx, c, it.Obs)
 		if err != nil {
 			return Result{}, err
 		}

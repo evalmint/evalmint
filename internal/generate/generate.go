@@ -6,12 +6,14 @@
 package generate
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/evalmint/evalmint/internal/checks"
@@ -63,11 +65,7 @@ func StratifiedSample(traces []*schema.Trace, limit int) []*schema.Trace {
 		s := Signature(t)
 		groups[s] = append(groups[s], t)
 	}
-	keys := make([]string, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(groups))
 	queues := make([][]*schema.Trace, len(keys))
 	for i, k := range keys {
 		queues[i] = append([]*schema.Trace(nil), groups[k]...)
@@ -110,7 +108,10 @@ func FormatTraces(traces []*schema.Trace) string {
 		for _, c := range t.ToolCalls {
 			row.ToolCalls = append(row.ToolCalls, call{c.Name, c.Arguments, c.Error})
 		}
-		b, _ := schema.Marshal(row)
+		b, err := schema.Marshal(row)
+		if err != nil {
+			b = []byte(fmt.Sprintf("%+v", row))
+		}
 		rows[i] = string(b)
 	}
 	return strings.Join(rows, "\n")
@@ -118,12 +119,12 @@ func FormatTraces(traces []*schema.Trace) string {
 
 // Propose asks the model for raw case proposals, one call per batch. It returns the
 // proposals and one error message per unusable batch. A client error stops the run.
-func Propose(traces []*schema.Trace, client llm.Client, batchSize int) ([]map[string]any, []string, error) {
+func Propose(ctx context.Context, traces []*schema.Trace, client llm.Client, batchSize int) ([]map[string]any, []string, error) {
 	proposals := []map[string]any{}
 	errs := []string{}
 	for i := 0; i < len(traces); i += batchSize {
 		batch := traces[i:min(i+batchSize, len(traces))]
-		r, err := client.Complete(System, "Traces, one JSON object per line:\n"+FormatTraces(batch), CasesSchema())
+		r, err := client.Complete(ctx, System, "Traces, one JSON object per line:\n"+FormatTraces(batch), CasesSchema())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -164,7 +165,7 @@ func toCase(p map[string]any, n int) (*schema.Case, error) {
 	p["status"], p["label"] = "draft", nil
 	b, err := json.Marshal(p)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %v", where, err)
+		return nil, fmt.Errorf("%s: %w", where, err)
 	}
 	c, err := schema.Parse[schema.Case](b, where)
 	if err != nil {
@@ -315,7 +316,7 @@ func DedupAndTrim(cases []*schema.Case, threshold float64, perCluster, target in
 	var picked [][]*schema.Case
 	for _, m := range Cluster(unique, threshold) {
 		s := append([]*schema.Case(nil), m...)
-		sort.SliceStable(s, func(i, j int) bool { return len(s[i].Checks) > len(s[j].Checks) })
+		slices.SortStableFunc(s, func(a, b *schema.Case) int { return cmp.Compare(len(b.Checks), len(a.Checks)) })
 		if len(s) > perCluster {
 			s = s[:max(perCluster, 0)]
 		}
@@ -359,8 +360,8 @@ type Options struct {
 var DefaultOptions = Options{Sample: 300, BatchSize: 25, Target: 100}
 
 // Cases runs the whole pipeline: sample, propose, validate, dedup and trim.
-func Cases(traces []*schema.Trace, client llm.Client, o Options) ([]*schema.Case, []string, error) {
-	proposals, errs, err := Propose(StratifiedSample(traces, o.Sample), client, o.BatchSize)
+func Cases(ctx context.Context, traces []*schema.Trace, client llm.Client, o Options) ([]*schema.Case, []string, error) {
+	proposals, errs, err := Propose(ctx, StratifiedSample(traces, o.Sample), client, o.BatchSize)
 	if err != nil {
 		return nil, nil, err
 	}

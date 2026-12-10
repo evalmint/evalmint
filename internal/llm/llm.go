@@ -8,6 +8,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +38,7 @@ type Schema = map[string]any
 // Client is anything that completes a prompt. schema may be nil.
 type Client interface {
 	Model() string
-	Complete(system, prompt string, schema Schema) (Response, error)
+	Complete(ctx context.Context, system, prompt string, schema Schema) (Response, error)
 }
 
 // BudgetExceeded is returned when the spend cap is reached.
@@ -73,7 +74,10 @@ func (f *Fake) Model() string {
 }
 
 // Complete returns the next scripted reply.
-func (f *Fake) Complete(system, prompt string, schema Schema) (Response, error) {
+func (f *Fake) Complete(ctx context.Context, system, prompt string, schema Schema) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
 	f.Calls = append(f.Calls, Call{system, prompt, schema})
 	if len(f.Replies) == 0 {
 		return Response{}, errors.New("FakeLLM has no scripted reply left")
@@ -110,7 +114,7 @@ func NewRedacting(inner Client) *RedactingClient {
 func (c *RedactingClient) Model() string { return c.Inner.Model() }
 
 // Complete redacts and forwards one call.
-func (c *RedactingClient) Complete(system, prompt string, schema Schema) (Response, error) {
+func (c *RedactingClient) Complete(ctx context.Context, system, prompt string, schema Schema) (Response, error) {
 	if c.SpentUSD >= c.MaxUSD {
 		return Response{}, &BudgetExceeded{fmt.Sprintf("spend cap $%.2f reached ($%.4f spent)", c.MaxUSD, c.SpentUSD)}
 	}
@@ -118,7 +122,7 @@ func (c *RedactingClient) Complete(system, prompt string, schema Schema) (Respon
 	if r == nil {
 		r = redact.Default
 	}
-	resp, err := c.Inner.Complete(r(system), r(prompt), schema)
+	resp, err := c.Inner.Complete(ctx, r(system), r(prompt), schema)
 	if err != nil {
 		return resp, err
 	}

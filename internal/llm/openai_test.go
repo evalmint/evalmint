@@ -1,12 +1,15 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // reply is a minimal OpenAI-compatible chat completion.
@@ -25,7 +28,7 @@ func TestOpenAICompleteRequestAndCost(t *testing.T) {
 
 	c := NewOpenAI(srv.URL+"/v1", "m", "k")
 	c.InPricePer1K, c.OutPricePer1K = 0.001, 0.002
-	resp, err := c.Complete("sys", "user prompt", nil)
+	resp, err := c.Complete(context.Background(), "sys", "user prompt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +66,7 @@ func TestOpenAIEndpointTrailingSlash(t *testing.T) {
 		w.Write([]byte(reply))
 	}))
 	defer srv.Close()
-	if _, err := NewOpenAI(srv.URL+"/v1/", "m", "k").Complete("s", "u", nil); err != nil {
+	if _, err := NewOpenAI(srv.URL+"/v1/", "m", "k").Complete(context.Background(), "s", "u", nil); err != nil {
 		t.Fatal(err)
 	}
 	if gotPath != "/v1/chat/completions" {
@@ -78,7 +81,7 @@ func TestOpenAINoKeySendsNoAuth(t *testing.T) {
 		w.Write([]byte(reply))
 	}))
 	defer srv.Close()
-	if _, err := NewOpenAI(srv.URL+"/v1", "m", "").Complete("s", "u", nil); err != nil {
+	if _, err := NewOpenAI(srv.URL+"/v1", "m", "").Complete(context.Background(), "s", "u", nil); err != nil {
 		t.Fatal(err)
 	}
 	if seen {
@@ -91,7 +94,7 @@ func TestOpenAINon2xxIsError(t *testing.T) {
 		http.Error(w, "model not found", http.StatusNotFound)
 	}))
 	defer srv.Close()
-	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete("s", "u", nil)
+	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete(context.Background(), "s", "u", nil)
 	if err == nil || !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "model not found") {
 		t.Errorf("err = %v, want 404 + body", err)
 	}
@@ -102,8 +105,67 @@ func TestOpenAIEmptyChoicesIsError(t *testing.T) {
 		w.Write([]byte(`{"choices":[]}`))
 	}))
 	defer srv.Close()
-	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete("s", "u", nil)
+	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete(context.Background(), "s", "u", nil)
 	if err == nil || !strings.Contains(err.Error(), "no choices") {
 		t.Errorf("err = %v, want no-choices error", err)
+	}
+}
+
+func TestOpenAINilHTTPClientFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(reply))
+	}))
+	defer srv.Close()
+	c := &OpenAI{BaseURL: srv.URL + "/v1", ModelName: "m"}
+	resp, err := c.Complete(context.Background(), "s", "u", nil)
+	if err != nil || resp.Text != `{"verdict":"pass"}` {
+		t.Fatalf("resp = %+v, err = %v", resp, err)
+	}
+}
+
+func TestOpenAIMalformedJSONIsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{not valid json`))
+	}))
+	defer srv.Close()
+	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete(context.Background(), "s", "u", nil)
+	var syn *json.SyntaxError
+	if !errors.As(err, &syn) || !strings.Contains(err.Error(), "bad response") {
+		t.Fatalf("err = %v, want wrapped *json.SyntaxError", err)
+	}
+}
+
+func TestOpenAIErrorTruncationRuneSafe(t *testing.T) {
+	longBody := strings.Repeat("é", 600)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, longBody, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete(context.Background(), "s", "u", nil)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if !utf8.ValidString(msg) {
+		t.Errorf("truncated error message is invalid UTF-8: %q", msg)
+	}
+	if !strings.HasSuffix(msg, "...") {
+		t.Errorf("expected truncated suffix '...', got %q", msg[max(0, len(msg)-20):])
+	}
+	if got := truncate([]byte("αβγδε"), 3); got != "αβγ..." {
+		t.Errorf("truncate = %q, want %q", got, "αβγ...")
+	}
+}
+
+func TestOpenAIRespectsCanceledContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(reply))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := NewOpenAI(srv.URL+"/v1", "m", "k").Complete(ctx, "s", "u", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
