@@ -1,0 +1,162 @@
+name: Evalmint Regression Gate
+description: Run an evalmint regression suite and gate a candidate run against a baseline.
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  cases:
+    description: Path to the cases JSONL file.
+    required: true
+  command:
+    description: Agent command executed via sh -c (mutually exclusive with traces).
+    required: false
+    default: ""
+  traces:
+    description: Path to recorded traces JSONL to score directly without running an agent (mutually exclusive with command).
+    required: false
+    default: ""
+  config:
+    description: Path to evalmint.toml configuration file.
+    required: false
+    default: evalmint.toml
+  baseline-dir:
+    description: Directory containing the baseline run. Omit to run the suite without gating (e.g. when recording a baseline on main).
+    required: false
+    default: ""
+  candidate-dir:
+    description: Directory where candidate run outputs (records.jsonl, summary.json, gate.md) are written.
+    required: false
+    default: runs/candidate
+  calibration:
+    description: Optional path to calibration.json for the LLM grader gate.
+    required: false
+    default: ""
+  tools:
+    description: Tool execution mode (replay or live). Defaults to evalmint's automatic selection.
+    required: false
+    default: ""
+  grade:
+    description: Run the LLM grader on cases with a rubric ('true' or 'false'). Requires [grader] in config.
+    required: false
+    default: "false"
+  go-version:
+    description: Go version used to build evalmint.
+    required: false
+    default: "1.27"
+
+outputs:
+  verdict:
+    description: Gate verdict (PASS, BLOCKED, SKIPPED, or ERROR).
+    value: ${{ steps.gate.outputs.verdict }}
+  report-path:
+    description: Path to the generated gate.md report, or empty when gating is skipped.
+    value: ${{ steps.gate.outputs.report-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ inputs.go-version }}
+
+    - name: Build evalmint
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${RUNNER_TEMP}/evalmint/bin"
+        (cd "${ACTION_PATH}" && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/evalmint/bin/evalmint" ./cmd/evalmint)
+        echo "${RUNNER_TEMP}/evalmint/bin" >> "${GITHUB_PATH}"
+
+    - name: Run evalmint suite
+      id: run
+      shell: bash
+      env:
+        INPUT_CASES: ${{ inputs.cases }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_TRACES: ${{ inputs.traces }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CANDIDATE_DIR: ${{ inputs.candidate-dir }}
+        INPUT_TOOLS: ${{ inputs.tools }}
+        INPUT_GRADE: ${{ inputs.grade }}
+      run: |
+        set -euo pipefail
+
+        if [[ -n "${INPUT_COMMAND}" && -n "${INPUT_TRACES}" ]]; then
+          echo "::error::Provide either 'command' or 'traces', not both."
+          exit 2
+        fi
+        if [[ -z "${INPUT_COMMAND}" && -z "${INPUT_TRACES}" ]]; then
+          echo "::error::Provide either 'command' or 'traces'."
+          exit 2
+        fi
+
+        args=(run --cases "${INPUT_CASES}" --out "${INPUT_CANDIDATE_DIR}")
+        if [[ -n "${INPUT_COMMAND}" ]]; then
+          args+=(--command "${INPUT_COMMAND}")
+        else
+          args+=(--traces "${INPUT_TRACES}")
+        fi
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          args+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ -n "${INPUT_TOOLS}" ]]; then
+          args+=(--tools "${INPUT_TOOLS}")
+        fi
+        if [[ "${INPUT_GRADE}" == "true" ]]; then
+          args+=(--grade)
+        fi
+
+        "${RUNNER_TEMP}/evalmint/bin/evalmint" "${args[@]}"
+
+    - name: Gate candidate against baseline
+      id: gate
+      shell: bash
+      env:
+        INPUT_BASELINE_DIR: ${{ inputs.baseline-dir }}
+        INPUT_CANDIDATE_DIR: ${{ inputs.candidate-dir }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CALIBRATION: ${{ inputs.calibration }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${INPUT_BASELINE_DIR}" ]]; then
+          echo "verdict=SKIPPED" >> "${GITHUB_OUTPUT}"
+          echo "report-path=" >> "${GITHUB_OUTPUT}"
+          echo "No baseline-dir provided; skipping gate."
+          exit 0
+        fi
+
+        args=(gate --baseline "${INPUT_BASELINE_DIR}" --candidate "${INPUT_CANDIDATE_DIR}")
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          args+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ -n "${INPUT_CALIBRATION}" ]]; then
+          args+=(--calibration "${INPUT_CALIBRATION}")
+        fi
+
+        set +e
+        "${RUNNER_TEMP}/evalmint/bin/evalmint" "${args[@]}"
+        rc=$?
+        set -e
+
+        report_path="${INPUT_CANDIDATE_DIR}/gate.md"
+        if [[ -f "${report_path}" ]]; then
+          echo "report-path=${report_path}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "report-path=" >> "${GITHUB_OUTPUT}"
+        fi
+
+        if [[ ${rc} -eq 0 ]]; then
+          echo "verdict=PASS" >> "${GITHUB_OUTPUT}"
+          exit 0
+        elif [[ ${rc} -eq 1 ]]; then
+          echo "verdict=BLOCKED" >> "${GITHUB_OUTPUT}"
+          exit 1
+        else
+          echo "verdict=ERROR" >> "${GITHUB_OUTPUT}"
+          exit "${rc}"
+        fi

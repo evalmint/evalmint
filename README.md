@@ -154,6 +154,23 @@ def call_tool(name, args, real_tool):
 
 All thresholds live in `evalmint.toml` (see the commented file in this repo): absolute minimums, drops relative to the baseline (counted in cases for small categories), per-category floors, a `critical` tag, the grader calibration thresholds, and `[gate] max_off_trace` (absent by default: off-trace cases are reported, not blocked). Unknown keys are errors, so a typo cannot silently switch a rule off. Without a calibration file, failures found only by the LLM grader are reported as advisory and do not block.
 
+## GitHub Action
+
+Run `evalmint` in CI with the composite action at the root of this repository (`action.yml`). It builds `evalmint`, runs the candidate suite, gates against a stored baseline, writes the Markdown report to the GitHub Actions job summary, and exposes `verdict` and `report-path` outputs:
+
+```yaml
+- uses: evalmint/evalmint@main
+  with:
+    cases: examples/cases.jsonl
+    command: python3 examples/toy_agent.py
+    baseline-dir: runs/main
+    candidate-dir: runs/pr-${{ github.event.pull_request.number }}
+```
+
+- **PR gating with baseline caching**: [`examples/workflows/evalmint-pr.yml`](examples/workflows/evalmint-pr.yml) caches `main`'s baseline run so pull requests gate against it without re-running `main`.
+- **Nightly production drift checks**: [`examples/workflows/evalmint-nightly.yml`](examples/workflows/evalmint-nightly.yml) imports freshly exported traces and replays them with `--traces` against the baseline.
+- **Full setup and input reference**: [`docs/github-action.md`](docs/github-action.md).
+
 ## Privacy
 
 Traces stay where you run the tool. There is no hosted component and no telemetry. Every model call goes through a redacting wrapper (default regex redactor for emails, phone numbers, Luhn-valid card numbers and IBANs), and an optional spend cap stops calls before they exceed it. API keys are read from the environment and never written to records or reports.

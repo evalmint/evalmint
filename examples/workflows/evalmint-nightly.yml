@@ -1,0 +1,72 @@
+# Example workflow: nightly drift check against freshly imported production traces.
+# Copy to .github/workflows/evalmint-nightly.yml and replace the "Fetch production traces"
+# step with your trace export command (e.g. from S3, GCS, or your observability backend).
+
+name: Evalmint Nightly Drift Check
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # Daily at 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore main baseline from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runs/main
+          key: evalmint-baseline-${{ github.sha }}
+          restore-keys: |
+            evalmint-baseline-
+
+      - name: Verify baseline exists
+        run: |
+          if [[ ! -f runs/main/summary.json ]]; then
+            echo "::error::No cached baseline found for main. Run the PR workflow on main first."
+            exit 1
+          fi
+
+      # Replace this step with your production trace export (S3, GCS, Langfuse, OTel, etc.).
+      - name: Fetch production traces
+        run: |
+          mkdir -p data
+          cp examples/traces.jsonl data/raw-traces.jsonl
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Import and redact traces
+        run: |
+          go run github.com/evalmint/evalmint/cmd/evalmint@main \
+            import data/raw-traces.jsonl \
+            --out data/traces.jsonl \
+            --redact \
+            --config evalmint.toml
+
+      - name: Replay traces and gate against baseline
+        id: evalmint
+        uses: evalmint/evalmint@main
+        with:
+          cases: examples/cases.jsonl
+          traces: data/traces.jsonl
+          config: evalmint.toml
+          baseline-dir: runs/main
+          candidate-dir: runs/nightly
+
+      - name: Upload nightly drift report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evalmint-nightly-${{ github.run_id }}
+          path: runs/nightly
+          retention-days: 30
