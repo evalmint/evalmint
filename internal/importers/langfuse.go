@@ -67,7 +67,7 @@ func (l Langfuse) Load(path string) (*Result, error) {
 
 	switch {
 	case strings.HasPrefix(path, "langfuse://"):
-		apiBase, pubKey, secKey, raws, err = fetchLangfuseURI(path)
+		apiBase, pubKey, secKey, raws, errs, err = fetchLangfuseURI(path)
 	case isHTTPURL(path):
 		apiBase, pubKey, secKey, raws, errs, err = fetchLangfuseURL(path)
 	default:
@@ -91,7 +91,9 @@ func (l Langfuse) Load(path string) (*Result, error) {
 			continue
 		}
 		if apiBase != "" && needsObservationFetch(lt.Observations) {
-			hydrateLangfuseTrace(apiBase, pubKey, secKey, &lt)
+			if err := hydrateLangfuseTrace(apiBase, pubKey, secKey, &lt); err != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", where, err))
+			}
 		}
 		tr := buildLFTrace(lt)
 		addTrace(res, seen, tr, l.Name(), where)
@@ -108,23 +110,23 @@ func langfuseEnvBaseURL() string {
 	return defaultLangfuseBaseURL
 }
 
-func fetchLangfuseURI(uri string) (string, string, string, []json.RawMessage, error) {
+func fetchLangfuseURI(uri string) (string, string, string, []json.RawMessage, []string, error) {
 	pub := os.Getenv("LANGFUSE_PUBLIC_KEY")
 	sec := os.Getenv("LANGFUSE_SECRET_KEY")
 	if pub == "" || sec == "" {
-		return "", "", "", nil, fmt.Errorf("langfuse: LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY must be set")
+		return "", "", "", nil, nil, fmt.Errorf("langfuse: LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY must be set")
 	}
 	u, err := url.Parse(uri)
 	if err != nil {
-		return "", "", "", nil, fmt.Errorf("langfuse: invalid URI %q: %w", uri, err)
+		return "", "", "", nil, nil, fmt.Errorf("langfuse: invalid URI %q: %w", uri, err)
 	}
 	base := langfuseEnvBaseURL()
 	reqURL := base + "/api/public/traces"
 	if u.RawQuery != "" {
 		reqURL += "?" + u.RawQuery
 	}
-	raws, err := fetchLangfusePages(reqURL, pub, sec)
-	return base, pub, sec, raws, err
+	raws, warns, err := fetchLangfusePages(reqURL, pub, sec)
+	return base, pub, sec, raws, warns, err
 }
 
 func fetchLangfuseURL(rawURL string) (string, string, string, []json.RawMessage, []string, error) {
@@ -136,8 +138,8 @@ func fetchLangfuseURL(rawURL string) (string, string, string, []json.RawMessage,
 	}
 	base := u.Scheme + "://" + u.Host
 	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/api/public/traces") {
-		raws, err := fetchLangfusePages(rawURL, pub, sec)
-		return base, pub, sec, raws, nil, err
+		raws, warns, err := fetchLangfusePages(rawURL, pub, sec)
+		return base, pub, sec, raws, warns, err
 	}
 	body, err := doLangfuseGET(rawURL, pub, sec)
 	if err != nil {
@@ -158,14 +160,15 @@ func doLangfuseGET(rawURL, pub, sec string) ([]byte, error) {
 	return doHTTP(req)
 }
 
-func fetchLangfusePages(baseURL, pub, sec string) ([]json.RawMessage, error) {
+func fetchLangfusePages(baseURL, pub, sec string) ([]json.RawMessage, []string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var all []json.RawMessage
 	startPage := parsePositiveInt(u.Query().Get("page"), 1)
-	for page := startPage; page < startPage+100; page++ {
+	const maxPages = 100
+	for page := startPage; page < startPage+maxPages; page++ {
 		q := u.Query()
 		if page > startPage || q.Get("page") != "" {
 			q.Set("page", strconv.Itoa(page))
@@ -173,7 +176,7 @@ func fetchLangfusePages(baseURL, pub, sec string) ([]json.RawMessage, error) {
 		u.RawQuery = q.Encode()
 		body, err := doLangfuseGET(u.String(), pub, sec)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var resp struct {
 			Data []json.RawMessage `json:"data"`
@@ -183,14 +186,16 @@ func fetchLangfusePages(baseURL, pub, sec string) ([]json.RawMessage, error) {
 			} `json:"meta"`
 		}
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return nil, fmt.Errorf("langfuse: invalid traces response: %w", err)
+			return nil, nil, fmt.Errorf("langfuse: invalid traces response: %w", err)
 		}
 		all = append(all, resp.Data...)
 		if resp.Meta.TotalPages == 0 || page >= resp.Meta.TotalPages || len(resp.Data) == 0 {
-			break
+			return all, nil, nil
 		}
 	}
-	return all, nil
+	// There were more pages than the cap allowed: don't silently drop the rest.
+	warn := fmt.Sprintf("langfuse: stopped after %d pages; results may be truncated — narrow the query (e.g. by date) or raise the page size", maxPages)
+	return all, []string{warn}, nil
 }
 
 // needsObservationFetch reports whether observations are ID strings rather than objects.
@@ -202,19 +207,23 @@ func needsObservationFetch(obs []json.RawMessage) bool {
 	return len(trimmed) > 0 && trimmed[0] == '"'
 }
 
-func hydrateLangfuseTrace(apiBase, pub, sec string, lt *lfTrace) {
+func hydrateLangfuseTrace(apiBase, pub, sec string, lt *lfTrace) error {
 	if lt.ID == "" {
-		return
+		return nil
 	}
 	detailURL := apiBase + "/api/public/traces/" + url.PathEscape(lt.ID)
 	body, err := doLangfuseGET(detailURL, pub, sec)
 	if err != nil {
-		return
+		return fmt.Errorf("fetch observations for trace %s: %w", lt.ID, err)
 	}
 	var full lfTrace
-	if json.Unmarshal(body, &full) == nil && len(full.Observations) > 0 {
+	if err := json.Unmarshal(body, &full); err != nil {
+		return fmt.Errorf("decode observations for trace %s: %w", lt.ID, err)
+	}
+	if len(full.Observations) > 0 {
 		lt.Observations = full.Observations
 	}
+	return nil
 }
 
 func buildLFTrace(lt lfTrace) *schema.Trace {
