@@ -1,0 +1,99 @@
+# Example workflow: store main's baseline run and gate every pull request against it.
+# Copy to .github/workflows/evalmint-pr.yml and replace the agent setup and command
+# with your own agent.
+
+name: Evalmint Regression Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs on main to produce and cache the baseline run so PRs do not have to re-run main.
+  baseline:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Replace with whatever runtime your agent needs (Node, Python, Go, etc.).
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run baseline suite on main
+        uses: evalmint/evalmint@main
+        with:
+          cases: examples/cases.jsonl
+          command: python3 examples/toy_agent.py
+          config: evalmint.toml
+          candidate-dir: runs/main
+
+      - name: Cache baseline run for pull requests
+        uses: actions/cache/save@v4
+        with:
+          path: runs/main
+          key: evalmint-baseline-${{ github.sha }}
+
+      - name: Upload baseline run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: evalmint-baseline
+          path: runs/main
+          retention-days: 30
+
+  # Runs on pull requests: restores main's cached baseline and gates the PR against it.
+  gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request
+        uses: actions/checkout@v4
+
+      # Replace with whatever runtime your agent needs.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore main baseline from cache
+        id: baseline-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runs/main
+          key: evalmint-baseline-${{ github.event.pull_request.base.sha }}
+          restore-keys: |
+            evalmint-baseline-
+
+      - name: Verify baseline exists
+        run: |
+          if [[ ! -f runs/main/summary.json ]]; then
+            echo "::error::No cached baseline found for main. Push to main or trigger workflow_dispatch on main first."
+            exit 1
+          fi
+
+      - name: Run suite and gate PR against main
+        id: evalmint
+        uses: evalmint/evalmint@main
+        with:
+          cases: examples/cases.jsonl
+          command: python3 examples/toy_agent.py
+          config: evalmint.toml
+          baseline-dir: runs/main
+          candidate-dir: runs/pr-${{ github.event.pull_request.number }}
+
+      - name: Upload PR run and gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evalmint-pr-${{ github.event.pull_request.number }}
+          path: runs/pr-${{ github.event.pull_request.number }}
+          retention-days: 14
