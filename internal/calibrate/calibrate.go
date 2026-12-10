@@ -61,11 +61,11 @@ func CohenKappa(pairs []Pair) float64 {
 
 // Score is the calibration score.
 type Score struct {
-	N            int
-	Agreement    float64
-	Kappa        float64
-	Confusion    map[string]int // human_<h>_grader_<g> -> count
-	LabelBalance map[string]int
+	N            int            `json:"n"`
+	Agreement    float64        `json:"agreement"`
+	Kappa        float64        `json:"kappa"`
+	Confusion    map[string]int `json:"confusion"` // human_<h>_grader_<g> -> count
+	LabelBalance map[string]int `json:"label_balance"`
 }
 
 // ScoreLabels compares human labels with grader verdicts.
@@ -108,15 +108,17 @@ func ScoreLabels(human, grader []string) (Score, error) {
 
 // Item is one labelled case with the grader's verdict.
 type Item struct {
-	CaseID, Human, Grader string
-	Reason                string
+	CaseID string `json:"case_id"`
+	Human  string `json:"human"`
+	Grader string `json:"grader"`
+	Reason string `json:"reason"`
 }
 
 // Result is the calibration report.
 type Result struct {
 	Score
-	Warnings []string
-	Items    []Item
+	Warnings []string `json:"warnings"`
+	Items    []Item   `json:"items"`
 }
 
 // Labelled is a labelled case with the output the human labelled.
@@ -128,7 +130,7 @@ type Labelled struct {
 // Calibrate grades every labelled rubric case and scores agreement with the labels.
 func Calibrate(ctx context.Context, items []Labelled, grader run.Grader) (Result, error) {
 	var human, verdicts []string
-	var rows []Item
+	rows := []Item{}
 	for _, it := range items {
 		c := it.Case
 		if c.Label == "" || c.Rubric == "" {
