@@ -299,30 +299,46 @@ func Marshal(v any) ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
-// WriteJSONL writes one JSON object per line, creating the parent directory.
+// WriteJSONL writes one JSON object per line, creating the parent directory. It
+// writes a temp file in the same directory and renames it into place, so a failed
+// or interrupted write leaves any existing file untouched (no truncated output).
 func WriteJSONL[T any](path string, rows []T) (n int, err error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 0, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.CreateTemp(dir, ".jsonl-*.tmp")
 	if err != nil {
 		return 0, err
 	}
+	tmp := f.Name()
+	// ponytail: remove the temp file on any error path; after a successful rename
+	// err is nil so this is a no-op and tmp no longer exists at its old name.
 	defer func() {
-		err = errors.Join(err, f.Close())
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
 	}()
+	if err = f.Chmod(0o644); err != nil {
+		return 0, err
+	}
 	w := bufio.NewWriter(f)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	for _, r := range rows {
-		if err := enc.Encode(r); err != nil {
+		if err = enc.Encode(r); err != nil {
 			return 0, err
 		}
 	}
-	if err := w.Flush(); err != nil {
+	if err = w.Flush(); err != nil {
 		return 0, err
 	}
-	return len(rows), nil
+	if err = f.Close(); err != nil {
+		return 0, err
+	}
+	err = os.Rename(tmp, path)
+	return len(rows), err
 }
 
 // Validator is a record with a Validate method.

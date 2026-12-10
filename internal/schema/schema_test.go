@@ -134,6 +134,34 @@ func TestWriteJSONLAndRunRecordRoundTrip(t *testing.T) {
 	}
 }
 
+// failRow fails to marshal when Fail is set, to exercise WriteJSONL's error path.
+type failRow struct{ Fail bool }
+
+func (f failRow) MarshalJSON() ([]byte, error) {
+	if f.Fail {
+		return nil, errors.New("boom")
+	}
+	return []byte(`{"ok":true}`), nil
+}
+
+func TestWriteJSONLAtomicOnError(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "cases.jsonl")
+	if err := os.WriteFile(p, []byte("ORIGINAL\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Second row fails mid-write; the existing file must be left untouched.
+	if _, err := WriteJSONL(p, []failRow{{}, {Fail: true}}); err == nil {
+		t.Fatal("expected a marshal error")
+	}
+	if got, _ := os.ReadFile(p); string(got) != "ORIGINAL\n" {
+		t.Errorf("failed write corrupted the existing file: %q", got)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Errorf("temp file left behind: %d entries in dir", len(ents))
+	}
+}
+
 func TestFixtureMatchingIsExact(t *testing.T) {
 	r := "ok"
 	fx := []ToolFixture{{Name: "refund", Args: map[string]any{"id": "BK-1", "amount": 40.0, "confirm": true}, Result: &r},
