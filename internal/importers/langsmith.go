@@ -48,7 +48,7 @@ func (l LangSmith) Load(path string) (*Result, error) {
 	var err error
 	switch {
 	case strings.HasPrefix(path, "langsmith://"):
-		raws, err = fetchLangSmithURI(path)
+		raws, errs, err = fetchLangSmithURI(path)
 	case isHTTPURL(path):
 		raws, errs, err = fetchLangSmithURL(path)
 	default:
@@ -67,14 +67,14 @@ func (l LangSmith) Load(path string) (*Result, error) {
 	return res, nil
 }
 
-func fetchLangSmithURI(uri string) ([]json.RawMessage, error) {
+func fetchLangSmithURI(uri string) ([]json.RawMessage, []string, error) {
 	apiKey := os.Getenv("LANGSMITH_API_KEY")
 	if apiKey == "" {
-		return nil, fmt.Errorf("langsmith: LANGSMITH_API_KEY is not set")
+		return nil, nil, fmt.Errorf("langsmith: LANGSMITH_API_KEY is not set")
 	}
 	u, err := url.Parse(uri)
 	if err != nil {
-		return nil, fmt.Errorf("langsmith: invalid URI %q: %w", uri, err)
+		return nil, nil, fmt.Errorf("langsmith: invalid URI %q: %w", uri, err)
 	}
 	endpoint := strings.TrimRight(os.Getenv("LANGSMITH_ENDPOINT"), "/")
 	if endpoint == "" {
@@ -86,7 +86,7 @@ func fetchLangSmithURI(uri string) ([]json.RawMessage, error) {
 	if project != "" {
 		sid, err := resolveLangSmithSession(endpoint, apiKey, project)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sessionIDs = []string{sid}
 	}
@@ -101,8 +101,8 @@ func fetchLangSmithURL(rawURL string) ([]json.RawMessage, []string, error) {
 	}
 	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/runs/query") {
 		limit := parsePositiveInt(u.Query().Get("limit"), 100)
-		raws, err := queryLangSmithRuns(rawURL, apiKey, nil, limit)
-		return raws, nil, err
+		raws, warns, err := queryLangSmithRuns(rawURL, apiKey, nil, limit)
+		return raws, warns, err
 	}
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -142,10 +142,11 @@ func resolveLangSmithSession(endpoint, apiKey, project string) (string, error) {
 	return sessions[0].ID, nil
 }
 
-func queryLangSmithRuns(queryURL, apiKey string, sessionIDs []string, limit int) ([]json.RawMessage, error) {
+func queryLangSmithRuns(queryURL, apiKey string, sessionIDs []string, limit int) ([]json.RawMessage, []string, error) {
 	var all []json.RawMessage
 	cursor := ""
-	for page := 0; page < 100; page++ {
+	const maxPages = 100
+	for page := 0; page < maxPages; page++ {
 		payload := map[string]any{"is_root": true, "limit": limit}
 		if len(sessionIDs) > 0 {
 			payload["session"] = sessionIDs
@@ -155,11 +156,11 @@ func queryLangSmithRuns(queryURL, apiKey string, sessionIDs []string, limit int)
 		}
 		b, err := json.Marshal(payload)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		req, err := http.NewRequest(http.MethodPost, queryURL, bytes.NewReader(b))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if apiKey != "" {
@@ -167,23 +168,25 @@ func queryLangSmithRuns(queryURL, apiKey string, sessionIDs []string, limit int)
 		}
 		body, err := doHTTP(req)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var resp struct {
 			Runs    []json.RawMessage `json:"runs"`
 			Cursors map[string]string `json:"cursors"`
 		}
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return nil, fmt.Errorf("langsmith: invalid runs response: %w", err)
+			return nil, nil, fmt.Errorf("langsmith: invalid runs response: %w", err)
 		}
 		all = append(all, resp.Runs...)
 		next := resp.Cursors["next"]
 		if next == "" || len(resp.Runs) == 0 {
-			break
+			return all, nil, nil
 		}
 		cursor = next
 	}
-	return all, nil
+	// The cursor still pointed to more runs after maxPages: don't silently drop them.
+	warn := fmt.Sprintf("langsmith: stopped after %d pages; results may be truncated — narrow the query or raise the page limit", maxPages)
+	return all, []string{warn}, nil
 }
 
 func parsePositiveInt(s string, fallback int) int {

@@ -130,3 +130,42 @@ func TestLangfuseHTTPPaginationAndHydration(t *testing.T) {
 		t.Errorf("want missing key error, got %v", err)
 	}
 }
+
+func TestLangfuseMalformedInput(t *testing.T) {
+	imp, _ := Get("langfuse")
+	// Truncated top-level JSON must be recorded, not panic or silently import nothing.
+	res, err := imp.Load(writeTempFile(t, "bad.json", `{"data": [ {"id": "ok"`))
+	if err != nil {
+		t.Fatalf("malformed input should not hard-fail Load: %v", err)
+	}
+	if len(res.Traces) != 0 || len(res.Errors) == 0 {
+		t.Fatalf("want 0 traces and a recorded error, got traces=%d errors=%v", len(res.Traces), res.Errors)
+	}
+}
+
+func TestLangfuseHydrationErrorRecorded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/public/traces" {
+			w.Write([]byte(`{"data":[{"id":"lf-x","input":"q","output":"a","observations":["obs-1"]}],"meta":{"page":1,"totalPages":1}}`))
+			return
+		}
+		// The per-trace observation fetch fails; it must not be swallowed.
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LANGFUSE_BASE_URL", srv.URL)
+	t.Setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+	t.Setenv("LANGFUSE_SECRET_KEY", "sk-test")
+
+	res, err := (Langfuse{}).Load("langfuse://traces?limit=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Traces) != 1 {
+		t.Fatalf("summary trace should still import, got traces=%d", len(res.Traces))
+	}
+	if !strings.Contains(strings.Join(res.Errors, "\n"), "observations for trace lf-x") {
+		t.Errorf("want the hydration failure recorded, got %v", res.Errors)
+	}
+}

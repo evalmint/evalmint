@@ -2,6 +2,7 @@ package importers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -136,5 +137,38 @@ func TestLangSmithHTTPPaginationAndAuth(t *testing.T) {
 	t.Setenv("LANGSMITH_API_KEY", "")
 	if _, err := (LangSmith{}).Load("langsmith://pedal-support"); err == nil || !strings.Contains(err.Error(), "LANGSMITH_API_KEY") {
 		t.Errorf("want missing key error, got %v", err)
+	}
+}
+
+func TestLangSmithMalformedInput(t *testing.T) {
+	imp, _ := Get("langsmith")
+	// Truncated top-level JSON must be recorded, not panic or silently import nothing.
+	res, err := imp.Load(writeTempFile(t, "bad.json", `{"runs": [ {"id": broken`))
+	if err != nil {
+		t.Fatalf("malformed input should not hard-fail Load: %v", err)
+	}
+	if len(res.Traces) != 0 || len(res.Errors) == 0 {
+		t.Fatalf("want 0 traces and a recorded error, got traces=%d errors=%v", len(res.Traces), res.Errors)
+	}
+}
+
+func TestLangSmithPaginationCapWarns(t *testing.T) {
+	var n int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Always hand back another run and a next cursor, so only the page cap stops us.
+		n++
+		fmt.Fprintf(w, `{"runs":[{"id":"run-%d","inputs":{"input":"q"},"outputs":{"output":"a"}}],"cursors":{"next":"cur-%d"}}`, n, n)
+	}))
+	defer srv.Close()
+
+	res, err := (LangSmith{}).Load(srv.URL + "/api/v1/runs/query?limit=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 100 || len(res.Traces) != 100 {
+		t.Fatalf("want 100 pages and 100 traces at the cap, got pages=%d traces=%d", n, len(res.Traces))
+	}
+	if !strings.Contains(strings.Join(res.Errors, "\n"), "truncated") {
+		t.Errorf("want a truncation warning in Errors, got %v", res.Errors)
 	}
 }
