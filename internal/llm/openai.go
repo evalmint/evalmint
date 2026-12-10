@@ -8,6 +8,7 @@ package llm
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"time"
 )
+
+var defaultHTTPClient = &http.Client{Timeout: 60 * time.Second}
 
 // OpenAI is an OpenAI-compatible chat/completions client. BaseURL is the API base ending
 // in /v1 (e.g. https://api.openai.com/v1 or http://localhost:11434/v1); "/chat/completions"
@@ -67,9 +70,16 @@ func (c *OpenAI) endpoint() string {
 	return strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
 }
 
+func (c *OpenAI) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return defaultHTTPClient
+}
+
 // Complete sends one chat completion. schema is ignored (see the package note). A non-2xx
 // reply or an empty choices list is an error.
-func (c *OpenAI) Complete(system, prompt string, schema Schema) (Response, error) {
+func (c *OpenAI) Complete(ctx context.Context, system, prompt string, schema Schema) (Response, error) {
 	body, err := json.Marshal(oaRequest{
 		Model:     c.ModelName,
 		Messages:  []oaMessage{{"system", system}, {"user", prompt}},
@@ -78,7 +88,7 @@ func (c *OpenAI) Complete(system, prompt string, schema Schema) (Response, error
 	if err != nil {
 		return Response{}, err
 	}
-	req, err := http.NewRequest(http.MethodPost, c.endpoint(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(), bytes.NewReader(body))
 	if err != nil {
 		return Response{}, err
 	}
@@ -86,7 +96,7 @@ func (c *OpenAI) Complete(system, prompt string, schema Schema) (Response, error
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return Response{}, err
 	}
@@ -116,8 +126,9 @@ func (c *OpenAI) Complete(system, prompt string, schema Schema) (Response, error
 
 func truncate(b []byte, n int) string {
 	s := strings.TrimSpace(string(b))
-	if len(s) > n {
-		return s[:n] + "..."
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "..."
 	}
 	return s
 }

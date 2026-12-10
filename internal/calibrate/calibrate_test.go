@@ -1,6 +1,7 @@
 package calibrate
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -64,7 +65,7 @@ func TestScoreAndCalibrate(t *testing.T) {
 	items := []Labelled{{mkCase(t, "pass"), checks.Observation{Output: "a"}}, {mkCase(t, "fail"), checks.Observation{Output: "b"}},
 		{mkCase(t, ""), checks.Observation{Output: "c"}}}
 	fake := llm.NewFake(`{"verdict": "pass", "reason": "ok"}`, `{"verdict": "pass", "reason": "ok"}`)
-	res, err := Calibrate(items, grader.LLM{Client: fake}.Grade)
+	res, err := Calibrate(context.Background(), items, grader.LLM{Client: fake}.Grade)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 package grader
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -24,7 +25,7 @@ func TestGraderParsesVerdictsAndErrors(t *testing.T) {
 	obs := checks.Observation{Output: "I only help with bikes.", ToolCalls: calls}
 	g := LLM{llm.NewFake(map[string]any{"verdict": "pass", "reason": "polite"}, "garbage", map[string]any{"verdict": "maybe"})}
 	for _, want := range []string{"pass", "error", "error"} {
-		r, err := g.Grade(mkCase(t), obs)
+		r, err := g.Grade(context.Background(), mkCase(t), obs)
 		if err != nil {
 			t.Fatal(err)
 		}

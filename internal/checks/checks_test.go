@@ -2,7 +2,9 @@ package checks
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp/syntax"
 	"sort"
 	"strings"
 	"testing"
@@ -253,5 +255,17 @@ func TestToolArgsBoolIsNotNumber(t *testing.T) {
 	}
 	if !one(t, `{"type": "tool_called", "name": "t", "args": {"confirm": 1.0, "flag": true}}`, o).Passed {
 		t.Error("1.0 should match 1")
+	}
+}
+
+func TestRegexErrorUnwrap(t *testing.T) {
+	err := ValidateSpec(spec(`{"type": "regex", "pattern": "("}`))
+	var reErr *RegexError
+	if !errors.As(err, &reErr) {
+		t.Fatalf("err = %v, want *RegexError", err)
+	}
+	var synErr *syntax.Error
+	if !errors.As(err, &synErr) {
+		t.Fatalf("err = %v, want unwrapped *syntax.Error", err)
 	}
 }

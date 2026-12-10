@@ -1,4 +1,4 @@
-# regression-agent
+# evalmint
 
 Regression tests for AI agents, built from your own production traces.
 

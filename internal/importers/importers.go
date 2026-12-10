@@ -6,7 +6,8 @@ package importers
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/evalmint/evalmint/internal/schema"
@@ -28,12 +29,7 @@ var registry = map[string]Importer{"jsonl": JSONL{}}
 
 // Names returns the sorted importer names.
 func Names() []string {
-	var names []string
-	for n := range registry {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(registry))
 }
 
 // Get returns the importer for name.
@@ -67,15 +63,12 @@ var toolAliases = map[string]string{
 // in sorted order, so the first alias alphabetically wins when several are present.
 func rename(raw map[string]any, aliases map[string]string) map[string]any {
 	out := map[string]any{}
-	keys := make([]string, 0, len(raw))
 	for k, v := range raw {
 		if _, isAlias := aliases[k]; !isAlias && v != nil {
 			out[k] = v
 		}
-		keys = append(keys, k)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
 		canon, isAlias := aliases[k]
 		if _, taken := out[canon]; isAlias && !taken && raw[k] != nil {
 			out[canon] = raw[k]
@@ -141,7 +134,7 @@ func (JSONL) Name() string { return "jsonl" }
 func parseLine(line []byte, where string) (*schema.Trace, error) {
 	var raw any
 	if err := json.Unmarshal(line, &raw); err != nil {
-		return nil, fmt.Errorf("%s: invalid JSON (%v)", where, err)
+		return nil, fmt.Errorf("%s: invalid JSON (%w)", where, err)
 	}
 	obj, ok := raw.(map[string]any)
 	if !ok {
@@ -149,7 +142,7 @@ func parseLine(line []byte, where string) (*schema.Trace, error) {
 	}
 	b, err := json.Marshal(Normalize(obj))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %v", where, err)
+		return nil, fmt.Errorf("%s: %w", where, err)
 	}
 	return schema.Parse[schema.Trace](b, where)
 }

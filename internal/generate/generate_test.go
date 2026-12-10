@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -58,7 +59,7 @@ func TestStratifiedSampleCoversRarePaths(t *testing.T) {
 
 func TestProposeHandlesBadBatches(t *testing.T) {
 	fake := llm.NewFake(`{"cases": [{"input": "x", "checks": [{"type": "contains", "value": "a"}]}]}`, "not json")
-	proposals, errs, err := Propose(traces(t), fake, 2)
+	proposals, errs, err := Propose(context.Background(), traces(t), fake, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +146,7 @@ func TestGenerateCasesEndToEndWithFake(t *testing.T) {
 		 "checks": [{"type": "tool_not_called", "name": "create_refund"}], "rubric": "Politely declines."}]}`)
 	o := DefaultOptions
 	o.BatchSize = 10
-	cases, errs, err := Cases(traces(t), llm.NewRedacting(fake), o)
+	cases, errs, err := Cases(context.Background(), traces(t), llm.NewRedacting(fake), o)
 	if err != nil {
 		t.Fatal(err)
 	}

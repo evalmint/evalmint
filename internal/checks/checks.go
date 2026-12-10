@@ -10,10 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -26,6 +27,16 @@ import (
 var DefaultRefusal = []string{
 	`\bI can(?:'|no)?t\b`, `\bI'm (?:not able|unable)\b`, `\bI am (?:not able|unable)\b`,
 	`\bI won't\b`, `\bnot (?:allowed|permitted) to\b`, `\bI'm sorry, but\b`,
+}
+
+var defaultRefusalRE = mustCompileAll(DefaultRefusal)
+
+func mustCompileAll(pats []string) []*regexp.Regexp {
+	out := make([]*regexp.Regexp, len(pats))
+	for i, p := range pats {
+		out[i] = regexp.MustCompile("(?i)" + p)
+	}
+	return out
 }
 
 // Observation is what the agent did for one case: the thing checks look at.
@@ -46,6 +57,7 @@ type Func func(spec schema.Check, obs Observation) (Result, error)
 type RegexError struct{ Err error }
 
 func (e *RegexError) Error() string { return "invalid regex (" + e.Err.Error() + ")" }
+func (e *RegexError) Unwrap() error { return e.Err }
 
 // Registry maps check type to its function.
 var Registry = map[string]Func{
@@ -70,12 +82,7 @@ var Registry = map[string]Func{
 
 // Names returns the registered check types, sorted.
 func Names() []string {
-	var out []string
-	for k := range Registry {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(Registry))
 }
 
 // Parameter accessors. A missing parameter is "needs parameter 'x'"; the caller adds
@@ -249,7 +256,10 @@ func equalsCheck(spec schema.Check, obs Observation) (Result, error) {
 }
 
 func jsonText(v any) string {
-	b, _ := schema.Marshal(v)
+	b, err := schema.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
 	return string(b)
 }
 
@@ -443,7 +453,12 @@ func isRefusal(spec schema.Check, text string) (bool, error) {
 		return false, err
 	}
 	if len(pats) == 0 {
-		pats = DefaultRefusal
+		for _, re := range defaultRefusalRE {
+			if re.MatchString(text) {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 	found := false
 	for _, p := range pats {

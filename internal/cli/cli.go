@@ -9,6 +9,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -47,12 +48,17 @@ Run "evalmint <command> -h" for the options of a command.
 // errUsage means the usage error was already printed.
 var errUsage = errors.New("usage error")
 
-type cmdFunc func(args []string, stdout, stderr io.Writer) (int, error)
+type cmdFunc func(ctx context.Context, args []string, stdout, stderr io.Writer) (int, error)
 
 var commands = map[string]cmdFunc{"import": cmdImport, "run": cmdRun, "gate": cmdGate}
 
-// Main runs the CLI and returns the exit code.
+// Main runs the CLI with a background context and returns the exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
+	return MainContext(context.Background(), args, stdout, stderr)
+}
+
+// MainContext runs the CLI with ctx and returns the exit code.
+func MainContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -70,7 +76,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "evalmint: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
-	code, err := cmd(args[1:], stdout, stderr)
+	code, err := cmd(ctx, args[1:], stdout, stderr)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return 0
@@ -117,7 +123,7 @@ func usageErr(fs *flag.FlagSet, format string, a ...any) error {
 	return errUsage
 }
 
-func cmdImport(args []string, stdout, stderr io.Writer) (int, error) {
+func cmdImport(_ context.Context, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlags("import", "PATH [options]", stderr)
 	format := fs.String("format", "jsonl", "trace format: one of jsonl")
 	out := fs.String("out", "data/traces.jsonl", "where to write the normalized traces")
@@ -269,7 +275,7 @@ func makeTarget(o *runOpts, cfg *config.Config, cases []*schema.Case, meta *run.
 	return targets.NewCommand(o.command, t, targets.ToolMode(meta.Tools), nil)
 }
 
-func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
+func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) (int, error) {
 	o, err := parseRun(args, stderr)
 	if err != nil {
 		return 0, err
@@ -301,7 +307,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	records, err := run.Suite(cases, target, g, onlyApproved)
+	records, err := run.Suite(ctx, cases, target, g, onlyApproved)
 	if err != nil {
 		return 0, err
 	}
@@ -403,7 +409,7 @@ func loadCalibration(path string) (*gate.Calibration, error) {
 	return c, nil
 }
 
-func cmdGate(args []string, stdout, stderr io.Writer) (int, error) {
+func cmdGate(_ context.Context, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlags("gate", "--baseline DIR --candidate DIR [options]", stderr)
 	baseDir := fs.String("baseline", "", "baseline run directory (required)")
 	candDir := fs.String("candidate", "", "candidate run directory (required)")

@@ -7,9 +7,12 @@
 package schema
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,11 +21,18 @@ import (
 )
 
 // Error is a schema validation error.
-type Error struct{ Msg string }
+type Error struct {
+	Msg string
+	Err error
+}
 
 func (e *Error) Error() string { return e.Msg }
+func (e *Error) Unwrap() error { return e.Err }
 
-func errf(format string, a ...any) *Error { return &Error{Msg: fmt.Sprintf(format, a...)} }
+func errf(format string, a ...any) *Error {
+	err := fmt.Errorf(format, a...)
+	return &Error{Msg: err.Error(), Err: errors.Unwrap(err)}
+}
 
 func blank(s string) bool { return strings.TrimSpace(s) == "" }
 
@@ -252,20 +262,30 @@ func (r *RunRecord) HasTag(tag string) bool { return slices.Contains(r.Tags, tag
 // ReadLines reads a text file and calls fn for every non-blank line with its 1-based
 // number. Lines are split on "\n" only.
 func ReadLines(path string, fn func(n int, line []byte) error) error {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	for i, line := range bytes.Split(b, []byte("\n")) {
-		line = bytes.TrimSuffix(line, []byte("\r"))
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
+	defer f.Close()
+	r := bufio.NewReader(f)
+	for n := 1; ; n++ {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return readErr
 		}
-		if err := fn(i+1, line); err != nil {
-			return err
+		if len(line) > 0 {
+			line = bytes.TrimSuffix(line, []byte("\n"))
+			line = bytes.TrimSuffix(line, []byte("\r"))
+			if len(bytes.TrimSpace(line)) > 0 {
+				if err := fn(n, line); err != nil {
+					return err
+				}
+			}
+		}
+		if readErr == io.EOF {
+			return nil
 		}
 	}
-	return nil
 }
 
 // Marshal is json.Marshal without HTML escaping, so "<id>" stays readable.
@@ -280,20 +300,29 @@ func Marshal(v any) ([]byte, error) {
 }
 
 // WriteJSONL writes one JSON object per line, creating the parent directory.
-func WriteJSONL[T any](path string, rows []T) (int, error) {
+func WriteJSONL[T any](path string, rows []T) (n int, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return 0, err
 	}
-	var b bytes.Buffer
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		err = errors.Join(err, f.Close())
+	}()
+	w := bufio.NewWriter(f)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
 	for _, r := range rows {
-		line, err := Marshal(r)
-		if err != nil {
+		if err := enc.Encode(r); err != nil {
 			return 0, err
 		}
-		b.Write(line)
-		b.WriteByte('\n')
 	}
-	return len(rows), os.WriteFile(path, b.Bytes(), 0o644)
+	if err := w.Flush(); err != nil {
+		return 0, err
+	}
+	return len(rows), nil
 }
 
 // Validator is a record with a Validate method.
@@ -306,7 +335,7 @@ type Validator[T any] interface {
 func Parse[T any, P Validator[T]](data []byte, where string) (*T, error) {
 	row := new(T)
 	if err := json.Unmarshal(data, row); err != nil {
-		return nil, errf("%s: invalid JSON (%v)", where, err)
+		return nil, errf("%s: invalid JSON (%w)", where, err)
 	}
 	return row, P(row).Validate(where)
 }

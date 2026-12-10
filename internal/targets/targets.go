@@ -50,7 +50,7 @@ const (
 // Target produces an observation for a case.
 type Target interface {
 	Name() string
-	Run(c *schema.Case) Result
+	Run(ctx context.Context, c *schema.Case) Result
 }
 
 func failed(err string) Result {
@@ -112,7 +112,7 @@ func NewReplay(traces []*schema.Trace) *Replay {
 func (r *Replay) Name() string { return "replay" }
 
 // Run returns the recorded output for c.
-func (r *Replay) Run(c *schema.Case) Result {
+func (r *Replay) Run(_ context.Context, c *schema.Case) Result {
 	t := r.byInput[strings.TrimSpace(c.Input)]
 	for _, id := range c.SourceTraceIDs {
 		if tr, ok := r.byID[id]; ok {
@@ -139,6 +139,9 @@ type Command struct {
 func NewCommand(command string, timeout time.Duration, tools ToolMode, extraEnv map[string]string) (*Command, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("empty command")
+	}
+	if timeout <= 0 {
+		return nil, errors.New("timeout must be greater than 0")
 	}
 	if tools != ToolsReplay && tools != ToolsLive {
 		return nil, fmt.Errorf("tool mode must be replay or live, got %q", tools)
@@ -173,14 +176,14 @@ func (c *Command) payload(cs *schema.Case) ([]byte, error) {
 func (c *Command) Name() string { return "command" }
 
 // Run sends the case on stdin and parses the reply on stdout.
-func (c *Command) Run(cs *schema.Case) Result {
+func (c *Command) Run(ctx context.Context, cs *schema.Case) Result {
 	payload, err := c.payload(cs)
 	if err != nil {
 		return failed(err.Error())
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
+	runCtx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", c.Command)
+	cmd := exec.CommandContext(runCtx, "sh", "-c", c.Command)
 	cmd.Env = c.Env
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
@@ -189,7 +192,7 @@ func (c *Command) Run(cs *schema.Case) Result {
 	start := time.Now()
 	err = cmd.Run()
 	wallMs := float64(time.Since(start).Microseconds()) / 1000
-	if ctx.Err() == context.DeadlineExceeded {
+	if runCtx.Err() == context.DeadlineExceeded {
 		return failed(fmt.Sprintf("timed out after %v", c.Timeout))
 	}
 	if err != nil {
