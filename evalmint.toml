@@ -28,7 +28,8 @@ min_agreement = 0.85
 min_kappa = 0.6
 
 [grader]                      # the LLM grader for cases with a rubric; used only by `run --grade`
-# base_url = "http://localhost:11434/v1"   # OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, OpenAI)
+# provider = "openai"                      # "openai" (default) or "anthropic"
+# base_url = "http://localhost:11434/v1"   # OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, OpenAI) or Anthropic base URL
 # model = "qwen2.5"                         # grader model served there
 # api_key_env = "OPENAI_API_KEY"           # env var holding the key; omit for a local endpoint
 # max_usd = 1.0                             # best-effort spend cap per run (checked before each call)
@@ -43,6 +44,15 @@ on_import = false             # true redacts PII in stored traces; model calls a
 min_savings_pct = 20.0
 min_speedup_pct = 30.0
 wait_gap_pp = 5.0
+
+# [[switch.candidates]]         # optional: run candidate models directly via `evalmint switch --cases ...`
+# name = "qwen-local"
+# provider = "openai"           # "openai" (default) or "anthropic"
+# base_url = "http://localhost:11434/v1"
+# model = "qwen2.5"
+# api_key_env = ""
+# input_price_per_1k = 0.0
+# output_price_per_1k = 0.0
 
 [run]
 timeout_s = 60

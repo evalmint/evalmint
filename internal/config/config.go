@@ -64,6 +64,7 @@ type Gate struct {
 // GraderClient is the [grader] section: how to reach the LLM grader. It is used only when
 // `evalmint run --grade` is given; committed config alone never starts spending.
 type GraderClient struct {
+	Provider      string   `toml:"provider"` // "openai" (default) or "anthropic"
 	BaseURL       string   `toml:"base_url"`
 	Model         string   `toml:"model"`
 	APIKeyEnv     string   `toml:"api_key_env"`
@@ -72,11 +73,26 @@ type GraderClient struct {
 	OutPricePer1K float64  `toml:"output_price_per_1k"`
 }
 
+// SwitchCandidate is a [[switch.candidates]] entry for running a model directly in
+// `evalmint switch`.
+type SwitchCandidate struct {
+	Name          string   `toml:"name"`
+	Provider      string   `toml:"provider"` // "openai" (default) or "anthropic"
+	BaseURL       string   `toml:"base_url"`
+	Model         string   `toml:"model"`
+	APIKeyEnv     string   `toml:"api_key_env"`
+	System        string   `toml:"system"`
+	MaxUSD        *float64 `toml:"max_usd"`
+	InPricePer1K  float64  `toml:"input_price_per_1k"`
+	OutPricePer1K float64  `toml:"output_price_per_1k"`
+}
+
 // Switch is the [switch] section.
 type Switch struct {
-	MinSavingsPct *float64 `toml:"min_savings_pct"`
-	MinSpeedupPct *float64 `toml:"min_speedup_pct"`
-	WaitGapPP     *float64 `toml:"wait_gap_pp"`
+	MinSavingsPct *float64          `toml:"min_savings_pct"`
+	MinSpeedupPct *float64          `toml:"min_speedup_pct"`
+	WaitGapPP     *float64          `toml:"wait_gap_pp"`
+	Candidates    []SwitchCandidate `toml:"candidates"`
 }
 
 // Config is the whole file.
@@ -110,12 +126,29 @@ func Parse(text string) (*Config, error) {
 			return nil, errf("[gate.floors] %s must be a pass rate between 0 and 1", cat)
 		}
 	}
-	if g := c.Grader; g.MaxUSD != nil && !(*g.MaxUSD > 0) {
-		return nil, errf("[grader] max_usd must be greater than 0")
-	} else if g.InPricePer1K < 0 || g.OutPricePer1K < 0 {
-		return nil, errf("[grader] prices must not be negative")
+	if err := validateModelClient("[grader]", c.Grader.Provider, c.Grader.MaxUSD, c.Grader.InPricePer1K, c.Grader.OutPricePer1K); err != nil {
+		return nil, err
+	}
+	for i, sc := range c.Switch.Candidates {
+		sec := fmt.Sprintf("[[switch.candidates]][%d]", i)
+		if err := validateModelClient(sec, sc.Provider, sc.MaxUSD, sc.InPricePer1K, sc.OutPricePer1K); err != nil {
+			return nil, err
+		}
 	}
 	return c, nil
+}
+
+func validateModelClient(section, provider string, maxUSD *float64, inPrice, outPrice float64) error {
+	if provider != "" && provider != "openai" && provider != "anthropic" {
+		return errf("%s provider must be openai or anthropic, got %q", section, provider)
+	}
+	if maxUSD != nil && !(*maxUSD > 0) {
+		return errf("%s max_usd must be greater than 0", section)
+	}
+	if inPrice < 0 || outPrice < 0 {
+		return errf("%s prices must not be negative", section)
+	}
+	return nil
 }
 
 func unknown(k toml.Key) error {
