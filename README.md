@@ -73,6 +73,10 @@ Gating main against itself passes and exits 0. You can also score the recorded p
 | Command | What it does |
 |---|---|
 | `evalmint import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
+| `evalmint generate --traces FILE --out FILE [--config evalmint.toml] [--sample N] [--batch-size N] [--target N] [--base-url URL] [--model MODEL]` | Sample traces across tool signatures, ask the configured LLM to propose draft cases, validate/dedup/cluster them, and write `cases.jsonl` for review. Always redacts prompts before calling the model and never spends without explicit config or `--base-url`/`--model`. |
+| `evalmint cases approve --cases FILE (--all \| ID ...) [--out FILE]` | Mark draft cases as `approved` by ID or `--all`. |
+| `evalmint label --cases FILE [--traces FILE \| --run DIR] [--only-rubric] [--all] [--approve] [--out FILE]` | Interactive terminal flow (and stdin-friendly) to label cases `pass`/`fail`, optionally displaying recorded trace or run outputs. |
+| `evalmint calibrate --cases FILE (--traces FILE \| --run DIR) [--out calibration.json] [--config evalmint.toml]` | Run the LLM grader on human-labelled rubric cases, compute agreement and Cohen's kappa, and write `calibration.json` for `gate --calibration`. |
 | `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR [--timeout S] [--tools replay\|live] [--grade]` | Validate every check, then run every case, score it, write `records.jsonl` and `summary.json`. `CMD` runs through `sh -c`. `--timeout` (or `[run] timeout_s`, default 60) is seconds per case and must be greater than 0; 0 is an error, not "no timeout". `--tools` defaults to `replay` when any case has `tool_fixtures`, else `live`. `--grade` runs the LLM grader on cases with a rubric (needs a `[grader]` in the config; spends money, so it is never on by default). |
 | `evalmint gate --baseline DIR --candidate DIR [--config evalmint.toml] [--calibration FILE]` | Compare two runs. Exit 0 PASS, 1 BLOCKED, 2 usage or config error. |
 | `evalmint switch --baseline DIR (--candidate DIR ... \| --cases FILE) [--config evalmint.toml] [--out switch.md]` | Compare candidate runs (or run `[[switch.candidates]]` models directly over OpenAI-compatible or Anthropic endpoints) against a baseline, printing `switch` / `wait` / `stay` verdicts and writing a markdown report with pass rate, gap, cost per case, p95 latency, and top newly failing cases. |
@@ -96,7 +100,7 @@ prices, since the grader makes one capped call per rubric case with no retries. 
 grader-only failures as advisory, so a fresh grader cannot block a merge until you have
 measured its agreement with `calibrate`.
 
-Coming in weeks 1 to 3: `generate` (LLM-proposed cases from traces, deduplicated and clustered), `label` and `calibrate` (grader agreement and Cohen's kappa on about 20 labelled cases), `switch` (weekly model comparison), more importers (OpenTelemetry GenAI, Langfuse, LangSmith) and a GitHub Action.
+Coming next: more importers (OpenTelemetry GenAI, Langfuse, LangSmith).
 
 ## Trace format (JSONL)
 

@@ -1,12 +1,16 @@
 // Package cli is the evalmint command line.
 //
 //	evalmint import traces.jsonl --out data/traces.jsonl [--redact]
+//	evalmint generate --traces data/traces.jsonl --out cases.jsonl --config evalmint.toml
+//	evalmint cases approve --cases cases.jsonl --all
+//	evalmint label --cases cases.jsonl --traces data/traces.jsonl
+//	evalmint calibrate --cases cases.jsonl --traces data/traces.jsonl --config evalmint.toml
 //	evalmint run --cases cases.jsonl --command "python my_agent.py" --out runs/pr
 //	evalmint run --cases cases.jsonl --traces data/traces.jsonl --out runs/prod
 //	evalmint gate --baseline runs/main --candidate runs/pr --config evalmint.toml
 //	evalmint switch --baseline runs/main --candidate runs/qwen --out switch.md
 //
-// Exit codes: 0 ok or PASS, 1 BLOCKED (gate) or import failure, 2 usage or config error.
+// Exit codes: 0 ok or PASS, 1 BLOCKED (gate) or import/generate failure, 2 usage or config error.
 package cli
 
 import (
@@ -39,10 +43,14 @@ const usage = `usage: evalmint <command> [options]
 Regression tests for AI agents, built from production traces.
 
 commands:
-  import   normalize a trace export into traces.jsonl
-  run      run a case suite against an agent and score it
-  gate     compare a candidate run with a baseline; exit 1 if blocked
-  switch   compare candidate models against a baseline and write switch.md
+  import     normalize a trace export into traces.jsonl
+  generate   propose draft cases from traces with an LLM
+  cases      manage cases (approve)
+  label      label cases pass/fail interactively
+  calibrate  measure LLM grader agreement against human labels
+  run        run a case suite against an agent and score it
+  gate       compare a candidate run with a baseline; exit 1 if blocked
+  switch     compare candidate models against a baseline and write switch.md
 
 Run "evalmint <command> -h" for the options of a command.
 `
@@ -50,17 +58,48 @@ Run "evalmint <command> -h" for the options of a command.
 // errUsage means the usage error was already printed.
 var errUsage = errors.New("usage error")
 
-type cmdFunc func(ctx context.Context, args []string, stdout, stderr io.Writer) (int, error)
+type cmdIO struct {
+	stdin          io.Reader
+	stdout, stderr io.Writer
+}
 
-var commands = map[string]cmdFunc{"import": cmdImport, "run": cmdRun, "gate": cmdGate, "switch": cmdSwitch}
+type cmdFunc func(ctx context.Context, args []string, io cmdIO) (int, error)
 
-// Main runs the CLI with a background context and returns the exit code.
+var commands = map[string]cmdFunc{
+	"import": func(ctx context.Context, a []string, io cmdIO) (int, error) {
+		return cmdImport(ctx, a, io.stdout, io.stderr)
+	},
+	"generate": func(ctx context.Context, a []string, io cmdIO) (int, error) {
+		return cmdGenerate(ctx, a, io.stdout, io.stderr)
+	},
+	"cases": func(_ context.Context, a []string, io cmdIO) (int, error) { return cmdCases(a, io.stdout, io.stderr) },
+	"label": cmdLabel,
+	"calibrate": func(ctx context.Context, a []string, io cmdIO) (int, error) {
+		return cmdCalibrate(ctx, a, io.stdout, io.stderr)
+	},
+	"run": func(ctx context.Context, a []string, io cmdIO) (int, error) {
+		return cmdRun(ctx, a, io.stdout, io.stderr)
+	},
+	"gate": func(ctx context.Context, a []string, io cmdIO) (int, error) {
+		return cmdGate(ctx, a, io.stdout, io.stderr)
+	},
+	"switch": func(ctx context.Context, a []string, io cmdIO) (int, error) {
+		return cmdSwitch(ctx, a, io.stdout, io.stderr)
+	},
+}
+
+// Main runs the CLI with a background context and os.Stdin, returning the exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
 	return MainContext(context.Background(), args, stdout, stderr)
 }
 
-// MainContext runs the CLI with ctx and returns the exit code.
+// MainContext runs the CLI with ctx (reading os.Stdin) and returns the exit code.
 func MainContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return MainWithInput(ctx, args, os.Stdin, stdout, stderr)
+}
+
+// MainWithInput runs the CLI with ctx and an explicit stdin reader (used by tests).
+func MainWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -78,7 +117,7 @@ func MainContext(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "evalmint: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
-	code, err := cmd(ctx, args[1:], stdout, stderr)
+	code, err := cmd(ctx, args[1:], cmdIO{stdin: stdin, stdout: stdout, stderr: stderr})
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return 0
@@ -344,6 +383,54 @@ func countRubrics(cases []*schema.Case, onlyApproved bool) int {
 	return n
 }
 
+// llmOverrides holds optional CLI overrides for the [grader] LLM client config.
+type llmOverrides struct {
+	baseURL, model, apiKeyEnv string
+	maxUSD                    float64
+	maxUSDSet                 bool
+}
+
+func addLLMFlags(fs *flag.FlagSet, o *llmOverrides) {
+	fs.StringVar(&o.baseURL, "base-url", "", "OpenAI-compatible endpoint URL (overrides [grader] base_url)")
+	fs.StringVar(&o.model, "model", "", "model name (overrides [grader] model)")
+	fs.StringVar(&o.apiKeyEnv, "api-key-env", "", "env var holding the API key (overrides [grader] api_key_env)")
+	fs.Float64Var(&o.maxUSD, "max-usd", 0, "best-effort spend cap in USD (overrides [grader] max_usd)")
+}
+
+func mergeLLMConfig(gc config.GraderClient, ov llmOverrides) (config.GraderClient, error) {
+	if ov.baseURL != "" {
+		gc.BaseURL = ov.baseURL
+	}
+	if ov.model != "" {
+		gc.Model = ov.model
+	}
+	if ov.apiKeyEnv != "" {
+		gc.APIKeyEnv = ov.apiKeyEnv
+	}
+	if ov.maxUSDSet {
+		if !(ov.maxUSD > 0) {
+			return gc, errors.New("--max-usd must be greater than 0")
+		}
+		v := ov.maxUSD
+		gc.MaxUSD = &v
+	}
+	return gc, nil
+}
+
+// buildGraderClient builds a RedactingClient from [grader] config with optional CLI
+// overrides, honoring the configured provider (openai or anthropic). PII is redacted
+// before every call and spend stops at the cap.
+func buildGraderClient(gc config.GraderClient, ov llmOverrides, caller string) (*llm.RedactingClient, error) {
+	gc, err := mergeLLMConfig(gc, ov)
+	if err != nil {
+		return nil, err
+	}
+	if gc.Provider != "anthropic" && (gc.BaseURL == "" || gc.Model == "") {
+		return nil, fmt.Errorf("%s needs [grader] base_url and model in the config (or --base-url and --model)", caller)
+	}
+	return buildLLMClient(caller, gc.Provider, gc.BaseURL, gc.Model, gc.APIKeyEnv, gc.InPricePer1K, gc.OutPricePer1K, gc.MaxUSD)
+}
+
 // buildGrader builds the LLM grader from [grader] config, wrapped in a RedactingClient so
 // PII is redacted before every call and spend stops at the cap. The max_usd cap is
 // best-effort: it is checked before each call, so the last call can overshoot, and an
@@ -351,7 +438,7 @@ func countRubrics(cases []*schema.Case, onlyApproved bool) int {
 // does not depend on prices: one call per rubric case, no retries, each with a capped
 // output, so the worst case is (rubric cases) bounded calls.
 func buildGrader(gc config.GraderClient) (run.Grader, *llm.RedactingClient, error) {
-	client, err := buildLLMClient("--grade needs [grader]", gc.Provider, gc.BaseURL, gc.Model, gc.APIKeyEnv, gc.InPricePer1K, gc.OutPricePer1K, gc.MaxUSD)
+	client, err := buildGraderClient(gc, llmOverrides{}, "--grade needs [grader]")
 	if err != nil {
 		return nil, nil, err
 	}

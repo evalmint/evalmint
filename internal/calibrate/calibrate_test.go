@@ -2,6 +2,7 @@ package calibrate
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -78,5 +79,18 @@ func TestScoreAndCalibrate(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("warnings = %v", res.Warnings)
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"n", "agreement", "kappa", "confusion", "label_balance", "warnings", "items"} {
+		if _, ok := m[k]; !ok {
+			t.Errorf("Result JSON missing %q: %s", k, b)
+		}
 	}
 }
