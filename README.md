@@ -72,7 +72,7 @@ Gating main against itself passes and exits 0. You can also score the recorded p
 
 | Command | What it does |
 |---|---|
-| `evalmint import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
+| `evalmint import PATH [--format jsonl\|langfuse\|langsmith\|otel] [--out FILE] [--redact] [--strict]` | Normalize a trace export (or fetch from Langfuse/LangSmith HTTP APIs). Bad entries are reported with locations and skipped, or fail the import with `--strict`. |
 | `evalmint generate --traces FILE --out FILE [--config evalmint.toml] [--sample N] [--batch-size N] [--target N] [--base-url URL] [--model MODEL]` | Sample traces across tool signatures, ask the configured LLM to propose draft cases, validate/dedup/cluster them, and write `cases.jsonl` for review. Always redacts prompts before calling the model and never spends without explicit config or `--base-url`/`--model`. |
 | `evalmint cases approve --cases FILE (--all \| ID ...) [--out FILE]` | Mark draft cases as `approved` by ID or `--all`. |
 | `evalmint label --cases FILE [--traces FILE \| --run DIR] [--only-rubric] [--all] [--approve] [--out FILE]` | Interactive terminal flow (and stdin-friendly) to label cases `pass`/`fail`, optionally displaying recorded trace or run outputs. |
@@ -100,11 +100,16 @@ prices, since the grader makes one capped call per rubric case with no retries. 
 grader-only failures as advisory, so a fresh grader cannot block a merge until you have
 measured its agreement with `calibrate`.
 
-Coming next: more importers (OpenTelemetry GenAI, Langfuse, LangSmith).
+## Trace formats
 
-## Trace format (JSONL)
+`evalmint import` normalizes four formats behind `--format`:
 
-One agent run per line. Only `id`, `input` and `output` are required; common aliases such as `prompt`, `response`, `trace_id` and `tools` are accepted.
+- **`jsonl`** (default): one agent run per line. Only `id`, `input` and `output` are required; common aliases such as `prompt`, `response`, `trace_id` and `tools` are accepted.
+- **`otel`**: OpenTelemetry GenAI spans exported as OTLP/JSON (`resourceSpans[].scopeSpans[].spans[]`, single document or NDJSON from the OTel Collector file exporter). Groups spans by `traceId` and reads `gen_ai.*` semantic conventions (`gen_ai.input.messages` / `gen_ai.prompt`, `gen_ai.output.messages` / `gen_ai.completion`, `gen_ai.request.model`, `gen_ai.usage.*_tokens`, `execute_tool` spans and tool events).
+- **`langsmith`**: local LangSmith JSON/JSONL run exports, or live API fetch via `langsmith://<project>` or an `http(s)://` URL using `LANGSMITH_API_KEY` (and optional `LANGSMITH_ENDPOINT`).
+- **`langfuse`**: local Langfuse JSON/JSONL trace exports, or live API fetch via `langfuse://traces` or an `http(s)://` URL using Basic Auth (`LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, optional `LANGFUSE_BASE_URL` / `LANGFUSE_HOST`).
+
+Canonical JSONL trace example:
 
 ```json
 {"id": "tr-0001", "input": "Where is my booking BK-6305?", "output": "Booking BK-6305: ...",

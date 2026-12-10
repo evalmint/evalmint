@@ -1,6 +1,6 @@
 // Package importers turns trace exports into normalized Trace records behind one
 // interface. Each importer reports bad entries with their location instead of failing
-// the whole file. Later: otel, langfuse and langsmith.
+// the whole file. Supported formats: jsonl, langfuse, langsmith and otel.
 package importers
 
 import (
@@ -25,7 +25,12 @@ type Importer interface {
 	Load(path string) (*Result, error)
 }
 
-var registry = map[string]Importer{"jsonl": JSONL{}}
+var registry = map[string]Importer{
+	"jsonl":     JSONL{},
+	"langfuse":  Langfuse{},
+	"langsmith": LangSmith{},
+	"otel":      OTel{},
+}
 
 // Names returns the sorted importer names.
 func Names() []string {
