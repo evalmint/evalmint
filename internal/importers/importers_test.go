@@ -91,8 +91,12 @@ func TestBadLinesAreReportedNotFatal(t *testing.T) {
 }
 
 func TestUnknownFormat(t *testing.T) {
-	if _, err := Get("csv"); err == nil || !strings.Contains(err.Error(), "available: jsonl") {
+	if _, err := Get("csv"); err == nil || !strings.Contains(err.Error(), "available: jsonl, langfuse, langsmith, otel") {
 		t.Fatalf("err = %v", err)
+	}
+	want := []string{"jsonl", "langfuse", "langsmith", "otel"}
+	if got := Names(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Names() = %v, want %v", got, want)
 	}
 }
 

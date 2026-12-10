@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/evalmint/evalmint/internal/config"
@@ -166,7 +167,7 @@ func usageErr(fs *flag.FlagSet, format string, a ...any) error {
 
 func cmdImport(_ context.Context, args []string, stdout, stderr io.Writer) (int, error) {
 	fs := newFlags("import", "PATH [options]", stderr)
-	format := fs.String("format", "jsonl", "trace format: one of jsonl")
+	format := fs.String("format", "jsonl", "trace format: one of "+strings.Join(importers.Names(), ", "))
 	out := fs.String("out", "data/traces.jsonl", "where to write the normalized traces")
 	redacting := fs.Bool("redact", false, "redact PII in the stored traces")
 	strict := fs.Bool("strict", false, "fail on any bad entry")

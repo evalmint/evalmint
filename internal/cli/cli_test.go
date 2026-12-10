@@ -331,3 +331,25 @@ func gateOut(d string) (string, int) {
 	code, out, _ := cli("gate", "--baseline", filepath.Join(d, "main"), "--candidate", filepath.Join(d, "pr"), "--config", cfg)
 	return out, code
 }
+
+func TestImportFormatsHelpAndOTel(t *testing.T) {
+	code, _, errs := cli("import", "-h")
+	if code != 0 || !strings.Contains(errs, "one of jsonl, langfuse, langsmith, otel") {
+		t.Fatalf("import -h: exit %d stderr %q", code, errs)
+	}
+	dir := t.TempDir()
+	in := filepath.Join(dir, "otel.json")
+	out := filepath.Join(dir, "traces.jsonl")
+	fixture := `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"ot-1","spanId":"sp-1","attributes":[{"key":"gen_ai.prompt","value":{"stringValue":"Email me at alex@example.com"}},{"key":"gen_ai.completion","value":{"stringValue":"Done."}}]}]}]}]}`
+	if err := os.WriteFile(in, []byte(fixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout := mustCLI(t, 0, "import", in, "--format", "otel", "--out", out, "--redact")
+	if !strings.Contains(stdout, "imported 1 traces") || !strings.Contains(stdout, "redacted") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	written := read(t, out)
+	if strings.Contains(written, "alex@example.com") || !strings.Contains(written, `"source":"otel"`) {
+		t.Errorf("written = %q", written)
+	}
+}
