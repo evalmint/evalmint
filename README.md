@@ -75,6 +75,7 @@ Gating main against itself passes and exits 0. You can also score the recorded p
 | `evalmint import PATH [--format jsonl] [--out FILE] [--redact] [--strict]` | Normalize a trace export. Bad lines are reported with line numbers and skipped, or fail the import with `--strict`. |
 | `evalmint run --cases FILE (--command CMD \| --traces FILE) --out DIR [--timeout S] [--tools replay\|live] [--grade]` | Validate every check, then run every case, score it, write `records.jsonl` and `summary.json`. `CMD` runs through `sh -c`. `--timeout` (or `[run] timeout_s`, default 60) is seconds per case and must be greater than 0; 0 is an error, not "no timeout". `--tools` defaults to `replay` when any case has `tool_fixtures`, else `live`. `--grade` runs the LLM grader on cases with a rubric (needs a `[grader]` in the config; spends money, so it is never on by default). |
 | `evalmint gate --baseline DIR --candidate DIR [--config evalmint.toml] [--calibration FILE]` | Compare two runs. Exit 0 PASS, 1 BLOCKED, 2 usage or config error. |
+| `evalmint switch --baseline DIR (--candidate DIR ... \| --cases FILE) [--config evalmint.toml] [--out switch.md]` | Compare candidate runs (or run `[[switch.candidates]]` models directly over OpenAI-compatible or Anthropic endpoints) against a baseline, printing `switch` / `wait` / `stay` verdicts and writing a markdown report with pass rate, gap, cost per case, p95 latency, and top newly failing cases. |
 
 ### The LLM grader (`--grade`)
 
@@ -84,7 +85,7 @@ summary is faithful). `evalmint run --grade` scores those cases with an LLM, but
 every deterministic check on the case has passed, so the grader never spends money
 rescuing a case that already failed.
 
-The grader talks to any OpenAI-compatible `/v1/chat/completions` endpoint, so a local model
+The grader talks to any OpenAI-compatible `/v1/chat/completions` endpoint (or Anthropic Messages API with `provider = "anthropic"`), so a local model
 on vLLM or Ollama keeps a run fully offline and needs no key; OpenRouter and hosted OpenAI
 work with a key in the env. Configure it under `[grader]` (see the commented `evalmint.toml`)
 and turn it on per run with `--grade` — a committed config never starts spending on its own.

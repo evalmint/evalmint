@@ -4,6 +4,7 @@
 //	evalmint run --cases cases.jsonl --command "python my_agent.py" --out runs/pr
 //	evalmint run --cases cases.jsonl --traces data/traces.jsonl --out runs/prod
 //	evalmint gate --baseline runs/main --candidate runs/pr --config evalmint.toml
+//	evalmint switch --baseline runs/main --candidate runs/qwen --out switch.md
 //
 // Exit codes: 0 ok or PASS, 1 BLOCKED (gate) or import failure, 2 usage or config error.
 package cli
@@ -41,6 +42,7 @@ commands:
   import   normalize a trace export into traces.jsonl
   run      run a case suite against an agent and score it
   gate     compare a candidate run with a baseline; exit 1 if blocked
+  switch   compare candidate models against a baseline and write switch.md
 
 Run "evalmint <command> -h" for the options of a command.
 `
@@ -50,7 +52,7 @@ var errUsage = errors.New("usage error")
 
 type cmdFunc func(ctx context.Context, args []string, stdout, stderr io.Writer) (int, error)
 
-var commands = map[string]cmdFunc{"import": cmdImport, "run": cmdRun, "gate": cmdGate}
+var commands = map[string]cmdFunc{"import": cmdImport, "run": cmdRun, "gate": cmdGate, "switch": cmdSwitch}
 
 // Main runs the CLI with a background context and returns the exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
@@ -349,18 +351,9 @@ func countRubrics(cases []*schema.Case, onlyApproved bool) int {
 // does not depend on prices: one call per rubric case, no retries, each with a capped
 // output, so the worst case is (rubric cases) bounded calls.
 func buildGrader(gc config.GraderClient) (run.Grader, *llm.RedactingClient, error) {
-	if gc.BaseURL == "" || gc.Model == "" {
-		return nil, nil, errors.New("--grade needs [grader] base_url and model in the config")
-	}
-	key := ""
-	if gc.APIKeyEnv != "" {
-		key = os.Getenv(gc.APIKeyEnv)
-	}
-	oa := llm.NewOpenAI(gc.BaseURL, gc.Model, key)
-	oa.InPricePer1K, oa.OutPricePer1K = gc.InPricePer1K, gc.OutPricePer1K
-	client := llm.NewRedacting(oa)
-	if gc.MaxUSD != nil {
-		client.MaxUSD = *gc.MaxUSD
+	client, err := buildLLMClient("--grade needs [grader]", gc.Provider, gc.BaseURL, gc.Model, gc.APIKeyEnv, gc.InPricePer1K, gc.OutPricePer1K, gc.MaxUSD)
+	if err != nil {
+		return nil, nil, err
 	}
 	return grader.LLM{Client: client}.Grade, client, nil
 }
@@ -449,8 +442,14 @@ func cmdGate(_ context.Context, args []string, stdout, stderr io.Writer) (int, e
 	return 0, nil
 }
 
-// publish writes gate.md, prints it, and appends it to the GitHub job summary when set.
+// publish writes a markdown report (gate.md or switch.md), prints it, and appends it to
+// the GitHub job summary when set.
 func publish(md, path string, stdout io.Writer) error {
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
 	if err := os.WriteFile(path, []byte(md), 0o644); err != nil {
 		return err
 	}

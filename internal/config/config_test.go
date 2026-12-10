@@ -47,6 +47,9 @@ func TestParseRejectsUnknownKeys(t *testing.T) {
 		{"[gate.floors]\nrefund = 1.5\n", "between 0 and 1"},
 		{"[grader]\nmax_usd = 0\n", "max_usd must be greater than 0"},
 		{"[grader]\ninput_price_per_1k = -1\n", "must not be negative"},
+		{"[grader]\nprovider = \"bogus\"\n", "provider must be openai or anthropic"},
+		{"[[switch.candidates]]\nprovider = \"bogus\"\n", "provider must be openai or anthropic"},
+		{"[[switch.candidates]]\nmax_usd = 0\n", "max_usd must be greater than 0"},
 	}
 	for _, tc := range cases {
 		_, err := Parse(tc.toml)
